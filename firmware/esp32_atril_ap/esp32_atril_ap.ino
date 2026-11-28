@@ -34,15 +34,11 @@
 //     siempre) o una cancion fija (esfuerzo 001-006, reposo 007-012).
 //  v8.3-2C ESTRELLAS (solo cambia el motor de las estrellas):
 //   - Se mueven como la prueba de estrellas (AccelStepper HALF4WIRE, setSpeed +
-//     runSpeed): velocidad CONSTANTE de 600 / 1100 medios pasos/s, sin rampa de
+//     runSpeed): velocidad CONSTANTE de 500 / 1100 medios pasos/s, sin rampa de
 //     aceleracion, y el cambio de sentido es inmediato. Cada paso lo da un
 //     temporizador del ESP32 (esp_timer) a la velocidad exacta, asi la velocidad
 //     ya no depende de lo que tarde el loop (opto, musica, luz, pagina, lazy susan).
-//   - SEGURIDAD sin endstop: si giran PASOS_SEGURIDAD_E medios pasos en un sentido
-//     sin pisar el microswitch, cambian de sentido igual. Se calcula con el carrete
-//     (DIAMETRO_CARRETE_MM = 37.5) y el hilo (LARGO_HILO_MM = 250): de un tope al
-//     otro el hilo se desenrolla y se vuelve a enrollar (2 x 250 mm); se usa el
-//     FACTOR_SEGURIDAD_E (90 %) de eso. Con el endstop funcionando no cambia nada.
+//   - Solo el endstop cambia el sentido de las estrellas.
 //   - La velocidad que eligen el premio / reposo (velEstrellas) NO cambia.
 //  Lo de abajo describe el v8.2; donde no coincida, manda esta nota.
 // ---------------------------------------------------------------------
@@ -277,19 +273,11 @@ const long MUY_LEJOS       = 1000000L;   // objetivo "infinito": gira hasta pisa
 // Arranque (como antes): al encender buscan el microswitch y ahi queda la posicion 0
 const int  V_HOMING_E      = 200;        // pasos completos/s al buscar el microswitch
                                          // (= los 400 medios pasos/s del arranque de la V3)
-// v8.3-2C ESTRELLAS: SEGURIDAD por si el endstop no se pisa (problemas mecanicos).
-// De un tope al otro el hilo se desenrolla y se vuelve a enrollar: 2 x LARGO_HILO_MM.
-const float DIAMETRO_CARRETE_MM = 37.5f;
-const float LARGO_HILO_MM       = 250.0f;
-const float PASOS_VUELTA_E      = 4076.0f;   // medios pasos por vuelta del eje del 28BYJ-48
-const float FACTOR_SEGURIDAD_E  = 0.90f;     // cambia de sentido al 90 % de ese recorrido
-const long  PASOS_SEGURIDAD_E   = (long)(FACTOR_SEGURIDAD_E * 2.0f * LARGO_HILO_MM /
-                                         (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);   // ~15 570 (14 s a 1100, 26 s a 600)
-const long HOMING_MAX_PASOS = PASOS_SEGURIDAD_E;   // si no lo encuentra en estos pasos, sigue sin el (antes 20000)
+const long HOMING_MAX_PASOS = 20000;     // si no lo encuentra en estos pasos, sigue sin el
 // Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
 // v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
 const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
-const int  V_ESTRELLAS_LENTO  = 600;   // durante el PREMIO (para seguirlas), calibrando o sin datos
+const int  V_ESTRELLAS_LENTO  = 500;   // durante el PREMIO (para seguirlas), calibrando o sin datos
 const int  ACELERACION   = 1500;    // (v8.3-2C ESTRELLAS: ya no se usa; las estrellas van sin rampa, como la prueba)
 const int  V_PLANETAS    = 400;    // pasos/s (~1.8 rpm, una vuelta del eje en ~34 s). Hasta ~400 si quieres mas rapido
 const int  ACEL_PLANETAS = 200;    // pasos/s^2: arranque suave del lazy susan
@@ -400,8 +388,7 @@ int  sentidoE = SENTIDO_INICIAL;
 bool endstopArmado = false;          // evita contar el mismo picado dos veces
 long vueltasEndstop = 0;
 long pasosHoming = 0;
-long posInicioE = 0;                 // v8.3-2C ESTRELLAS: donde empezo el giro actual (para la seguridad)
-long vueltasSeguridad = 0;           // v8.3-2C ESTRELLAS: cambios de sentido sin endstop
+long posInicioE = 0;                 // v8.3-2C ESTRELLAS: donde empezo el giro actual
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
@@ -1246,13 +1233,6 @@ void moverEstrellas() {
           Log.println("   Estrellas: microswitch presionado. Cambio de sentido.");
           sentidoE = -sentidoE;
           empezarAGirarE();                  // gira hacia el otro lado (espera a que se suelte)
-        } else if (labs(estrellas.currentPosition() - posInicioE) >= PASOS_SEGURIDAD_E) {
-          // v8.3-2C ESTRELLAS: seguridad. Ya recorrio casi todo el hilo sin pisar el endstop:
-          // cambia de sentido igual, para no jalar la estrella contra el tope.
-          vueltasSeguridad++;
-          Log.printf("!! Estrellas: %ld medios pasos sin pisar el microswitch. Cambio de sentido por seguridad.\n", PASOS_SEGURIDAD_E);
-          sentidoE = -sentidoE;
-          empezarAGirarE();
         }
         break;
       case E_REGRESANDO:
