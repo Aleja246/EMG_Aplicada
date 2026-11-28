@@ -32,6 +32,18 @@
 //     encendido, aunque no haya contraccion. Al apagarlo vuelve a lo normal.
 //   - CANCIONES: por cada grupo la pagina elige "aleatorio" (asi arranca
 //     siempre) o una cancion fija (esfuerzo 001-006, reposo 007-012).
+//  v8.3-2C ESTRELLAS (solo cambia el motor de las estrellas):
+//   - Se mueven como la prueba de estrellas (AccelStepper HALF4WIRE, setSpeed +
+//     runSpeed): velocidad CONSTANTE de 600 / 1100 medios pasos/s, sin rampa de
+//     aceleracion, y el cambio de sentido es inmediato. Cada paso lo da un
+//     temporizador del ESP32 (esp_timer) a la velocidad exacta, asi la velocidad
+//     ya no depende de lo que tarde el loop (opto, musica, luz, pagina, lazy susan).
+//   - SEGURIDAD sin endstop: si giran PASOS_SEGURIDAD_E medios pasos en un sentido
+//     sin pisar el microswitch, cambian de sentido igual. Se calcula con el carrete
+//     (DIAMETRO_CARRETE_MM = 37.5) y el hilo (LARGO_HILO_MM = 250): de un tope al
+//     otro el hilo se desenrolla y se vuelve a enrollar (2 x 250 mm); se usa el
+//     FACTOR_SEGURIDAD_E (90 %) de eso. Con el endstop funcionando no cambia nada.
+//   - La velocidad que eligen el premio / reposo (velEstrellas) NO cambia.
 //  Lo de abajo describe el v8.2; donde no coincida, manda esta nota.
 // ---------------------------------------------------------------------
 //  Entrada: el Arduino UNO R4 (arduino_emg_ap.ino) manda por el
@@ -163,6 +175,7 @@
 #include <esp_http_server.h>
 #include <esp_heap_caps.h>
 #include <stdarg.h>
+#include <esp_timer.h>                 // v8.3-2C ESTRELLAS: los pasos de las estrellas
 struct ArchivoWeb;
 // ------------------------- Pines (esquematico) -------------------------
 // Motor de giro (J4):      IN1..IN4 = IO23, IO22, IO21, IO19
@@ -190,8 +203,58 @@ const char *NOMBRE_ORDEN_P[N_ORDENES_P] = {"medio paso, IN1 IN3 IN2 IN4", "medio
   "paso completo, IN1 IN4 IN2 IN3"};
 int ordenP = ORDEN_PLANETAS;
 AccelStepper *planetas = &planetasOrden[ORDEN_PLANETAS];
+// v8.3-2C ESTRELLAS: medio paso a velocidad CONSTANTE, como la prueba de estrellas
+// (AccelStepper HALF4WIRE con setSpeed + runSpeed), pero cada paso lo da un temporizador
+// del ESP32 (esp_timer) justo a la velocidad pedida: no depende de lo que tarde el loop.
+// Misma secuencia de medio paso y mismo sentido que AccelStepper HALF4WIRE.
+portMUX_TYPE candadoEstrellas = portMUX_INITIALIZER_UNLOCKED;   // posicion: la cambian el temporizador y el loop
+class MotorEstrellas {
+ public:
+  MotorEstrellas(uint8_t p1, uint8_t p2, uint8_t p3, uint8_t p4) : pin{p1, p2, p3, p4} {}
+  void begin() {                       // pines en bajo (bobinas apagadas) y el temporizador listo
+    for (int k = 0; k < 4; k++) { pinMode(pin[k], OUTPUT); digitalWrite(pin[k], LOW); }
+    if (tmr) return;
+    esp_timer_create_args_t a = {};
+    a.callback = &MotorEstrellas::alTick; a.arg = this;
+    a.dispatch_method = ESP_TIMER_TASK; a.name = "estrellas";
+    if (esp_timer_create(&a, &tmr) != ESP_OK) tmr = NULL;
+  }
+  // Medios pasos por segundo con signo (+ / - = sentido); 0 = quieto. Como setSpeed + runSpeed.
+  void setSpeed(float v) {
+    if (v == vel) return;
+    vel = v;
+    if (!tmr) return;
+    esp_timer_stop(tmr);               // (si no estaba corriendo, no pasa nada)
+    long a = lroundf(fabsf(v));
+    if (a > 0) { dir = v > 0 ? 1 : -1; esp_timer_start_periodic(tmr, 1000000ULL / (uint64_t)a); }
+    else dir = 0;
+  }
+  float speed() const { return vel; }
+  long currentPosition() { portENTER_CRITICAL(&candadoEstrellas); long p = pos; portEXIT_CRITICAL(&candadoEstrellas); return p; }
+  void setCurrentPosition(long p) { portENTER_CRITICAL(&candadoEstrellas); pos = p; portEXIT_CRITICAL(&candadoEstrellas); }
+  long distanceToGo() { return 0; }    // sin destino: giran hasta que se les cambia la velocidad
+  void enableOutputs() { activo = true; }
+  void disableOutputs() { activo = false; for (int k = 0; k < 4; k++) digitalWrite(pin[k], LOW); }
+ private:
+  uint8_t pin[4];
+  esp_timer_handle_t tmr = NULL;
+  volatile float vel = 0;
+  volatile int dir = 0;
+  volatile bool activo = false;
+  volatile long pos = 0;
+  static void alTick(void *arg) { static_cast<MotorEstrellas *>(arg)->paso(); }
+  void paso() {
+    int d = dir;
+    if (!d || !activo) return;
+    portENTER_CRITICAL(&candadoEstrellas); pos += d; long p = pos; portEXIT_CRITICAL(&candadoEstrellas);
+    static const uint8_t SEC[8] = {0b0001, 0b0101, 0b0100, 0b0110, 0b0010, 0b1010, 0b1000, 0b1001};   // = AccelStepper step8
+    uint8_t m = SEC[p & 7];
+    for (int k = 0; k < 4; k++) digitalWrite(pin[k], (m >> k) & 1);
+    if (!activo) for (int k = 0; k < 4; k++) digitalWrite(pin[k], LOW);   // las apagaron justo ahora
+  }
+};
 // Estrellas: medio paso (HALF4WIRE), orden IN1, IN3, IN2, IN4 (igual que motor_endstop.ino)
-AccelStepper estrellas(AccelStepper::HALF4WIRE, 18, ORDEN_B_ESTRELLAS ? 17 : 16, ORDEN_B_ESTRELLAS ? 16 : 17, 4, false);
+MotorEstrellas estrellas(18, ORDEN_B_ESTRELLAS ? 17 : 16, ORDEN_B_ESTRELLAS ? 16 : 17, 4);
 
 const int PIN_ROJO  = 25;   // LEDR -> ULN2803 I1 + I2
 const int PIN_VERDE = 33;   // LEDG -> ULN2803 I3 + I4
@@ -214,12 +277,20 @@ const long MUY_LEJOS       = 1000000L;   // objetivo "infinito": gira hasta pisa
 // Arranque (como antes): al encender buscan el microswitch y ahi queda la posicion 0
 const int  V_HOMING_E      = 200;        // pasos completos/s al buscar el microswitch
                                          // (= los 400 medios pasos/s del arranque de la V3)
-const long HOMING_MAX_PASOS = 20000;     // si no lo encuentra en estos pasos, sigue sin el
+// v8.3-2C ESTRELLAS: SEGURIDAD por si el endstop no se pisa (problemas mecanicos).
+// De un tope al otro el hilo se desenrolla y se vuelve a enrollar: 2 x LARGO_HILO_MM.
+const float DIAMETRO_CARRETE_MM = 37.5f;
+const float LARGO_HILO_MM       = 250.0f;
+const float PASOS_VUELTA_E      = 4076.0f;   // medios pasos por vuelta del eje del 28BYJ-48
+const float FACTOR_SEGURIDAD_E  = 0.90f;     // cambia de sentido al 90 % de ese recorrido
+const long  PASOS_SEGURIDAD_E   = (long)(FACTOR_SEGURIDAD_E * 2.0f * LARGO_HILO_MM /
+                                         (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);   // ~15 570 (14 s a 1100, 26 s a 600)
+const long HOMING_MAX_PASOS = PASOS_SEGURIDAD_E;   // si no lo encuentra en estos pasos, sigue sin el (antes 20000)
 // Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
 // v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
 const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
 const int  V_ESTRELLAS_LENTO  = 600;   // durante el PREMIO (para seguirlas), calibrando o sin datos
-const int  ACELERACION   = 1500;    // pasos/s^2: que tan rapido arranca, frena y cambia de sentido
+const int  ACELERACION   = 1500;    // (v8.3-2C ESTRELLAS: ya no se usa; las estrellas van sin rampa, como la prueba)
 const int  V_PLANETAS    = 400;    // pasos/s (~1.8 rpm, una vuelta del eje en ~34 s). Hasta ~400 si quieres mas rapido
 const int  ACEL_PLANETAS = 200;    // pasos/s^2: arranque suave del lazy susan
 
@@ -329,6 +400,8 @@ int  sentidoE = SENTIDO_INICIAL;
 bool endstopArmado = false;          // evita contar el mismo picado dos veces
 long vueltasEndstop = 0;
 long pasosHoming = 0;
+long posInicioE = 0;                 // v8.3-2C ESTRELLAS: donde empezo el giro actual (para la seguridad)
+long vueltasSeguridad = 0;           // v8.3-2C ESTRELLAS: cambios de sentido sin endstop
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
@@ -649,14 +722,13 @@ void bobinasP(bool on) {
 }
 
 void detenerEstrellasYa() {
-  estrellas.setCurrentPosition(estrellas.currentPosition());  // alto inmediato, conserva la posicion
+  estrellas.setSpeed(0);             // alto inmediato, conserva la posicion
   bobinasE(false);
 }
 
 // Frenado suave (800 pasos/s^2). Si ya estan quietas, cancela cualquier destino.
 void frenarEstrellas() {
-  if (estrellas.speed() == 0) estrellas.moveTo(estrellas.currentPosition());
-  else estrellas.stop();
+  estrellas.setSpeed(0);             // v8.3-2C ESTRELLAS: se detienen ya, como la prueba ('s')
 }
 
 // v8.1: mediana de v[0..n) o, con abs = true, mediana de |v - centro| (MAD)
@@ -730,7 +802,8 @@ void iniciarCalibracion();
 // Estrellas: la posicion actual es 0 y empiezan a girar (como motor_endstop.ino)
 void empezarAGirarE() {
   bobinasE(true);
-  estrellas.moveTo((long)sentidoE * MUY_LEJOS);
+  estrellas.setSpeed(sentidoE * velE);   // v8.3-2C ESTRELLAS: velocidad constante, sin rampa
+  posInicioE = estrellas.currentPosition();
   estadoE = E_GIRANDO;
   endstopArmado = false;             // se arma hasta que el endstop este suelto
   Log.printf("   Estrellas: girando hacia el lado %s\n", sentidoE > 0 ? "POSITIVO" : "NEGATIVO");
@@ -747,7 +820,7 @@ void iniciarArranque() {
   pasosHoming = 0;
   sentidoE = SENTIDO_INICIAL;
   bobinasE(true);
-  estrellas.setMaxSpeed(V_HOMING_E);
+  posInicioE = estrellas.currentPosition();
   estrellas.setSpeed(SENTIDO_INICIAL * V_HOMING_E);
   velE = 0;
   dfVolumenEn = millis() + 2000;     // el DFPlayer pudo reiniciarse (paro): reenvia el volumen
@@ -763,8 +836,6 @@ void terminarArranque() {
   estrellas.setCurrentPosition(0);
   sentidoE = -SENTIDO_INICIAL;
   velE = V_ESTRELLAS_LENTO;
-  estrellas.setMaxSpeed(velE);
-  estrellas.setAcceleration(ACELERACION);
   empezarAGirarE();                  // espera a soltar el microswitch antes de contar el siguiente
   if (calibrado) iniciarSesion(); else iniciarCalibracion();
 }
@@ -1147,7 +1218,7 @@ void moverEstrellas() {
     if (topePresionado()) {
       Log.println(">> Tope encontrado. Las estrellas empiezan a subir y bajar.");
       terminarArranque();
-    } else if (estrellas.runSpeed() && ++pasosHoming > HOMING_MAX_PASOS) {
+    } else if ((pasosHoming = labs(estrellas.currentPosition() - posInicioE)) > HOMING_MAX_PASOS) {
       Log.println("!! No encontre el microswitch: la posicion 0 queda donde estan ahora (revisa microswitch y SENTIDO_INICIAL).");
       terminarArranque();
     }
@@ -1159,10 +1230,10 @@ void moverEstrellas() {
   } else {
     if (frenando) {                          // al seguir, retoman lo que hacian
       frenando = false;
-      estrellas.moveTo(estadoE == E_GIRANDO ? (long)sentidoE * MUY_LEJOS : 0);
+      estrellas.setSpeed(sentidoE * velE);
     }
     float v = velEstrellas();
-    if (v != velE) { velE = v; estrellas.setMaxSpeed(v); }
+    if (v != velE) { velE = v; estrellas.setSpeed(sentidoE * v); }
 
     switch (estadoE) {
       case E_GIRANDO:
@@ -1175,6 +1246,13 @@ void moverEstrellas() {
           Log.println("   Estrellas: microswitch presionado. Cambio de sentido.");
           sentidoE = -sentidoE;
           empezarAGirarE();                  // gira hacia el otro lado (espera a que se suelte)
+        } else if (labs(estrellas.currentPosition() - posInicioE) >= PASOS_SEGURIDAD_E) {
+          // v8.3-2C ESTRELLAS: seguridad. Ya recorrio casi todo el hilo sin pisar el endstop:
+          // cambia de sentido igual, para no jalar la estrella contra el tope.
+          vueltasSeguridad++;
+          Log.printf("!! Estrellas: %ld medios pasos sin pisar el microswitch. Cambio de sentido por seguridad.\n", PASOS_SEGURIDAD_E);
+          sentidoE = -sentidoE;
+          empezarAGirarE();
         }
         break;
       case E_REGRESANDO:
@@ -1188,8 +1266,7 @@ void moverEstrellas() {
     }
   }
 
-  if (estrellas.distanceToGo() != 0) { bobinasE(true); estrellas.run(); }
-  else bobinasE(false);
+  bobinasE(estrellas.speed() != 0);  // v8.3-2C ESTRELLAS: los pasos los da el temporizador
 }
 
 // El lazy susan gira SIEMPRE desde el encendido (arranque, calibracion, sesion y
@@ -1831,7 +1908,7 @@ void tareaRed(void *) {
 // ======================================================================
 void setup() {
   // Bobinas apagadas desde el primer instante
-  estrellas.enableOutputs(); estrellas.disableOutputs();
+  estrellas.begin();                 // v8.3-2C ESTRELLAS: pines en bajo y temporizador de pasos
   for (int k = 0; k < N_ORDENES_P; k++) { planetasOrden[k].enableOutputs(); planetasOrden[k].disableOutputs(); }
 
   Serial.setTxBufferSize(1024);
@@ -1847,8 +1924,6 @@ void setup() {
   pinMode(PIN_BOOT, INPUT_PULLUP);
   pinMode(PIN_PARO, INPUT);
 
-  estrellas.setMaxSpeed(V_ESTRELLAS_LENTO);
-  estrellas.setAcceleration(ACELERACION);
   for (int k = 0; k < N_ORDENES_P; k++) planetasOrden[k].setMaxSpeed(V_PLANETAS * 2);
 
   Serial2.begin(9600, SERIAL_8N1, EMG_RX, EMG_TX, EMG_INVERTIDO);   // enlace con el Arduino
