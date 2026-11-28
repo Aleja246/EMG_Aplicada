@@ -111,7 +111,7 @@ table.lista tbody tr { cursor: pointer; } table.lista tbody tr:hover { backgroun
 .tendencia { margin: 8px 0 0; }
 .chart-wrap { position: relative; }
 canvas { display: block; width: 100%; }
-canvas.prog { height: 230px; } canvas.rms { height: 220px; margin-top: 8px; } canvas.live { height: 240px; }
+canvas.prog { height: 230px; } canvas.rms { height: 220px; margin-top: 8px; } canvas.live { height: 200px; }
 .tip { position: absolute; background: #0b1030; border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; font-size: .82rem; pointer-events: none; }
 
 /* terapia en curso */
@@ -154,7 +154,8 @@ dialog::backdrop { background: rgba(3, 5, 20, .7); backdrop-filter: blur(3px); }
   .vivo-top span { font-size: .8rem; }
   .postura { font-size: 1.45rem; } .reloj { font-size: 1.6rem; }
   .vivo h3 { font-size: .9rem; margin-bottom: 2px; }
-  canvas.live { height: 150px; }
+  canvas.live { height: 120px; }
+  .canal-tit { font-size: .72rem; margin: 2px 0 0; }
   .graf-cab h3 { font-size: .85rem; } .zoom .btn { min-width: 34px; padding: 2px 8px; font-size: .85rem; }
   .leyenda { margin: 0; font-size: .72rem; }
   .vivo .form-actions, .vivo .form-actions.left { flex-wrap: nowrap; gap: 6px; }
@@ -170,9 +171,25 @@ dialog::backdrop { background: rgba(3, 5, 20, .7); backdrop-filter: blur(3px); }
 
 /* zoom y leyenda de la gráfica en vivo */
 .graf-cab { align-items: center; margin-top: 4px; } .graf-cab h3 { margin: 0; }
+/* switches de la terapia en curso: esfuerzo manual (verde, bajo el estado) y RMS (amarillo, junto al zoom) */
+.vivo-top .switch { display: flex; width: fit-content; margin-top: 8px; }
+.graf-ctrl { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.sw-rms { font-size: .82rem; color: var(--muted); }
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: .9rem; margin: 0; }
+.switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.switch .sw { position: relative; width: 40px; height: 22px; border-radius: 999px; background: rgba(255, 255, 255, .15); border: 1px solid var(--line); flex: none; transition: background .2s; }
+.switch .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--text); transition: transform .2s; }
+.switch input:checked + .sw { background: var(--primary); border-color: var(--primary); }
+.switch input:checked + .sw::after { transform: translateX(18px); background: var(--primary-ink); }
+.switch input:focus-visible + .sw { outline: 2px solid var(--primary); outline-offset: 2px; }
+.sw-esfuerzo input:checked + .sw { background: var(--green); border-color: var(--green); }
+.sw-rms input:checked + .sw { background: var(--star); border-color: var(--star); }
+.sw-rms input:checked + .sw::after { background: #3a2a00; }
 .zoom { display: flex; gap: 4px; } .zoom .btn { min-width: 40px; padding: 4px 10px; }
 .zoom #zoom-auto.on { border-color: var(--primary); color: var(--primary); }
 .leyenda { font-size: .78rem; color: var(--muted); margin: 2px 0 4px; }
+.canal-tit { font-size: .82rem; color: var(--muted); margin: 6px 0 2px; } .canal-tit b { color: var(--text); font-weight: 600; }
+.canal-tit span.mal { color: var(--amber); }
 .linea-act { display: inline-block; width: 18px; height: 3px; border-radius: 2px; background: var(--star); vertical-align: middle; margin-right: 4px; }
 
 /* diagnóstico (Ajustes) */

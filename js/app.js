@@ -31,19 +31,22 @@
   /* ---------- estado ---------- */
   let S = E.Store.settings();
   let proc, quality, chart, progChart;
+  let proc2, quality2, chart2;        // canal 2 (A1): solo se dibuja; el atril recibe por el opto el promedio de A0 y A1
   let view = 'home', patient = null;
   let emg = null, emgConn = { status: 'disconnected', msg: '' };
   let atril = null, atrilConn = { status: 'disconnected', msg: '' };
   let link = null, srv = null, sim = null, st = null;
   let rec = null;        // sesión en curso
   let fin = null;        // sesión terminada, esperando que la guarden
-  const rx = { lastData: 0, samples: 0, lastCount: 0, lastT: performance.now(), fs: 0, apartadas: 0 };
+  const rx = { lastData: 0, samples: 0, lastCount: 0, lastT: performance.now(), fs: 0, apartadas: 0, lastData2: 0 };
   let senalVivo = true;               // Ajustes > Diagnóstico: apagar la señal en vivo para comparar el ruido
   let prevCrit = new Set();
 
   function rebuildDsp() {
     proc = new E.Processor(S);
     quality = new E.SignalQuality(S.adcMax);
+    proc2 = new E.Processor(S);
+    quality2 = new E.SignalQuality(S.adcMax);
   }
 
   /* ---------- navegación ---------- */
@@ -54,7 +57,7 @@
     if (name === 'home') renderHome();
     if (name === 'patients') renderPatients();
     if (name === 'patient') renderPatient();
-    if (name === 'live') chart.setWindow(S.winS);
+    if (name === 'live') { chart.setWindow(S.winS); chart2.setWindow(S.winS); }
   }
   function salirDeSesion(destino) {
     if (rec && !confirm('La terapia sigue en curso. ¿Salir sin guardarla? Se perderán los datos de esta sesión.')) return;
@@ -134,11 +137,25 @@
   function onSamples(arr) {
     rx.lastData = performance.now(); rx.samples += arr.length;
     const flag = st && st.modo === 'SESION' ? (st.abajo ? 1 : 2) : 0;
+    const enLado = !!(rec && st && st.modo === 'SESION');
     for (let i = 0; i < arr.length; i++) {
       const tx = arr[i] & 0x8000, raw = arr[i] & 0x3FFF, x = proc.process(raw);
       if (tx) rx.apartadas++;
       else quality.feed(raw, proc.hpOut, x);
+      if (!tx && enLado) { rec.e0 += x * x; rec.n0++; }      // A0 = lado izquierdo
       chart.push(tx ? NaN : x, flag);
+    }
+  }
+  // Canal 2 (A1, Arduino v5.3-AP-2C): la misma cadena para dibujarlo, con su propia gráfica
+  function onSamples2(arr) {
+    rx.lastData2 = performance.now();
+    const flag = st && st.modo === 'SESION' ? (st.abajo ? 1 : 2) : 0;
+    const enLado = !!(rec && st && st.modo === 'SESION');
+    for (let i = 0; i < arr.length; i++) {
+      const tx = arr[i] & 0x8000, raw = arr[i] & 0x3FFF, x = proc2.process(raw);
+      if (!tx) quality2.feed(raw, proc2.hpOut, x);
+      if (!tx && enLado) { rec.e1 += x * x; rec.n1++; }      // A1 = lado derecho
+      chart2.push(tx ? NaN : x, flag);
     }
   }
   // El atril (ESP32) sirve la página: la conexión en vivo va al mismo lugar de donde vino la página
@@ -157,6 +174,7 @@
     rebuildDsp();
     link = new E.ServidorLink(servidorHost(), {
       onSamples,
+      onSamples2,
       onEstado,
       onServidor,
       onRtt: v => { rtt = v; },
@@ -182,13 +200,18 @@
   function startSim() {
     disconnectAll();
     rebuildDsp();
-    const asim = new E.AtrilSim(), blk = new E.BlockRms(S);
+    const asim = new E.AtrilSim(), blk = new E.BlockRms(S), blk2 = new E.BlockRms(S);
     sim = { atril: asim };
     atril = new E.AtrilLink(asim, onEstado, onAtrilStatus);
-    emg = new E.SimSource(arr => {
-      onSamples(arr);
-      for (let i = 0; i < arr.length; i++) { const mv = blk.feed(arr[i]); if (mv !== null) asim.feedBlock(mv); }
-    }, onEmgStatus, () => asim.simCtx(), S.fs);
+    let ult1 = null;
+    // Como el Arduino de dos canales: al atril va el promedio del RMS de A0 y A1
+    emg = new E.SimSource(arr => { onSamples(arr); ult1 = arr; }, onEmgStatus, () => asim.simCtx(), S.fs, arr2 => {
+      onSamples2(arr2);
+      for (let i = 0; i < arr2.length && ult1 && i < ult1.length; i++) {
+        const mv = blk.feed(ult1[i]), mv2 = blk2.feed(arr2[i]);
+        if (mv !== null) asim.feedBlock(mv2 !== null ? Math.round((mv + mv2) / 2) : mv);
+      }
+    });
     emg.start();
     toast('Modo demostración: el equipo está simulado, sirve para practicar.');
   }
@@ -230,24 +253,24 @@
   }
 
   /* ---------- música y volumen (lo único técnico que ve el fisio) ---------- */
-  // Cabeza ARRIBA: pistas 001-003 del DFPlayer; cabeza ABAJO: 004-006
+  // Canciones: esfuerzo 001-006 y reposo 007-012. Por grupo: "Aleatorio" (así arranca siempre el atril)
+  // o una canción fija. La elección vive en el atril (al encenderlo vuelve a aleatorio).
   const MUS_OPC = {
-    abajo: [['4,4,4', 'Canción 1'], ['5,5,5', 'Canción 2'], ['6,6,6', 'Canción 3']],
-    arriba: [['1,1,1', 'Canción 1'], ['2,2,2', 'Canción 2'], ['3,3,3', 'Canción 3']]
+    arriba: [[0, 'Aleatorio']].concat([1, 2, 3, 4, 5, 6].map((t, i) => [t, 'Canción ' + (i + 1)])),
+    abajo: [[0, 'Aleatorio']].concat([7, 8, 9, 10, 11, 12].map((t, i) => [t, 'Canción ' + (i + 1)]))
   };
-  const musValida = (l, v) => MUS_OPC[l].some(o => o[0] === v);
-  // Lo elegido en esta página (o Canción 1 si no hay elección válida: p. ej. la lista vieja "las tres")
-  function musElegida(l) {
-    if (!musValida(l, S['mus_' + l])) { S['mus_' + l] = MUS_OPC[l][0][0]; E.Store.saveSettings(S); }
-    return S['mus_' + l];
-  }
-  const musEnviado = { abajo: 0, arriba: 0 };
+  const musEnviado = {};
   function initMusica() {
     for (const l of ['abajo', 'arriba']) {
       const sel = $('mus-' + l);
       sel.innerHTML = MUS_OPC[l].map(() => '<option></option>').join('');
-      sel.querySelectorAll('option').forEach((o, i) => { o.value = MUS_OPC[l][i][0]; o.textContent = MUS_OPC[l][i][1]; });
-      sel.addEventListener('change', () => { S['mus_' + l] = sel.value; E.Store.saveSettings(S); enviarMusica(l, sel.value, true); });
+      sel.querySelectorAll('option').forEach((o, i) => { o.value = String(MUS_OPC[l][i][0]); o.textContent = MUS_OPC[l][i][1]; });
+      sel.addEventListener('change', () => {
+        const t = +sel.value, nombre = l === 'abajo' ? 'reposo' : 'esfuerzo';
+        if (!equipoListo() && !sim) { toast('El atril no está encendido.'); return; }
+        musEnviado[l] = performance.now();
+        atril.musica(l, [t, t, t]).then(ok => toast(ok ? 'Música de ' + nombre + ': ' + (t ? sel.selectedOptions[0].textContent : 'aleatoria') + '.' : 'El atril no recibió la música.'));
+      });
     }
     const v = $('vol');
     v.addEventListener('input', () => { $('vol-val').textContent = v.value; });
@@ -257,27 +280,17 @@
       atril.volumen(+v.value).then(ok => toast(ok ? 'Volumen ajustado a ' + v.value + ' de 30.' : 'El atril no recibió el volumen.'));
     });
   }
-  function enviarMusica(l, v, avisar) {
-    if (!equipoListo()) { if (avisar) toast('Se mandará al atril en cuanto esté encendido.'); return; }
-    musEnviado[l] = performance.now();
-    atril.musica(l, v.split(',').map(Number)).then(ok => {
-      if (avisar) toast(ok ? 'Música de la cabeza ' + l + ' guardada.' : 'El atril no recibió la música.');
-    });
-  }
   function syncMusica(s) {
     if (!s.musica) return;
-    for (const l of ['abajo', 'arriba']) {
-      const q = musElegida(l);
-      if (q !== s.musica[l].join(',') && performance.now() - musEnviado[l] > 4000) enviarMusica(l, q, false);
-    }
     if (S.volumen !== undefined && s.musica.vol !== undefined && s.musica.vol !== S.volumen &&
         performance.now() - (musEnviado.vol || 0) > 4000) { musEnviado.vol = performance.now(); atril.volumen(S.volumen); }
   }
   function renderAjustes() {
     const m = st && st.musica, on = !!m && equipoListo();
     for (const l of ['abajo', 'arriba']) {
-      const sel = $('mus-' + l);
-      if (document.activeElement !== sel) sel.value = musElegida(l);
+      const sel = $('mus-' + l), f = m ? m[l === 'abajo' ? 'fijaAbajo' : 'fijaArriba'] : undefined;
+      if (document.activeElement !== sel && f !== undefined && performance.now() - (musEnviado[l] || 0) > 1500) sel.value = String(f);
+      sel.disabled = !(on || sim);
     }
     const vol = S.volumen !== undefined ? S.volumen : (m && m.vol !== undefined ? m.vol : 15);
     if (document.activeElement !== $('vol')) $('vol').value = vol;
@@ -286,8 +299,8 @@
     if (document.activeElement !== $('aj-sens')) $('aj-sens').value = String(sens);
     $('aj-sens').disabled = !(equipoListo() || sim);
     $('mus-estado').textContent = on
-      ? 'Guardado en el atril. Suena una canción cuando el niño sostiene la cabeza y otra cuando se le cae.'
-      : 'El atril no está encendido: los cambios se mandarán en cuanto lo esté.';
+      ? 'Esfuerzo: canciones 001-006 · Reposo: 007-012. En "Aleatorio" cambian solas sin repetir hasta que suenan todas; también puedes fijar una.'
+      : 'El atril no está encendido: el volumen se mandará en cuanto lo esté.';
     const ed = E.Store.estado;
     $('datos-estado').textContent = ed.modo === 'indexeddb'
       ? 'Se guardan solo en este dispositivo y este navegador: ' + ed.pacientes + ' paciente(s), ' + ed.sesiones + ' sesión(es). ' +
@@ -315,6 +328,9 @@
       ['Pausas de la señal por WiFi lento', [d && d.lentos != null ? String(d.lentos) : '—', d && d.lentos ? 'mal' : '']],
       ['Mayor espera entre datos al atril (10 s)', [d && d.opto ? d.opto + ' ms (normal: 100)' : '—', d && d.opto > 250 ? 'mal' : '']],
       ['Rango de la señal en A0', [d && d.max != null ? (d.min * 5 / 16383).toFixed(2) + ' a ' + (d.max * 5 / 16383).toFixed(2) + ' V' : '—', '']],
+      ['Rango de la señal en A1', [d && d.mx2 != null ? (d.mn2 * 5 / 16383).toFixed(2) + ' a ' + (d.mx2 * 5 / 16383).toFixed(2) + ' V' : '—', '']],
+      ['RMS del canal A1', [d && d.r2 != null ? f1(d.r2) + ' mV' : '—', '']],
+      ['Lo que recibe el atril', [d && d.oc === 1 ? 'solo A0 (como v8.3 premio sostenido)' : d && d.c2 != null ? (d.c2 ? 'promedio de A0 y A1' : 'solo A0 (A1 desconectado o saturado)') : d ? 'solo A0 (Arduino de un canal)' : '—', d && d.oc !== 1 && d.c2 === 0 ? 'mal' : '']],
       ['Estado del atril', [st ? st.modo + (st.datos ? '' : ' · sin RMS del opto') : '—', st && !st.datos ? 'mal' : '']],
       ['RMS actual (opto)', [st ? st.rms + ' mV (mediana ' + f1(st.med) + ')' : '—', '']],
       ['Reposo de la calibración', [c && c.ok ? f1(c.reposo) + ' ± ' + f1(c.sd) + ' mV' : '—', c && c.inestable ? 'mal' : '']],
@@ -350,7 +366,7 @@
   function startRecording(s) {
     rec = {
       start: new Date().toISOString(), key: keyOf(s), t0: s.tSes, base: 0, last: s.tSes, minId: s.nAct,
-      abajoS: 0, caidas: 0, maxAbajoS: 0, curAbajoS: 0, eraAbajo: false,
+      abajoS: 0, caidas: 0, maxAbajoS: 0, curAbajoS: 0, eraAbajo: false, e0: 0, n0: 0, e1: 0, n1: 0,
       acts: [], seen: new Set(), rms: [], umbral: s.cal.uon, cal: fotoCal(s), recal: 0, pausaS: 0
     };
     toast('La terapia empezó: ASTRA ya está midiendo.');
@@ -420,6 +436,7 @@
         else if (q.noisy60) A.noisy = ['warn', 'Hay mucha interferencia eléctrica. Separa los cables del cargador o de la corriente.'];
       }
     }
+    estadoCanales(now);
     const el = $('alarms'); el.innerHTML = '';
     const crit = new Set();
     Object.entries(A).forEach(([k, [lvl, msg]]) => {
@@ -429,6 +446,20 @@
     });
     for (const k of crit) if (!prevCrit.has(k)) { beep(); break; }
     prevCrit = crit;
+  }
+
+  // Estado de cada canal junto a su gráfica (solo informa; las alarmas no cambian)
+  function estadoCanales(now) {
+    const pon = (id, txt, mal) => { const e = $(id); e.textContent = txt; e.className = mal ? 'mal' : ''; };
+    const q2 = quality2.evaluate();
+    if (!(emgConn.status === 'connected' || sim)) { pon('lv-c1', ''); pon('lv-c2', ''); return; }
+    const d = srv && srv.arduino && srv.arduino.diag;
+    pon('lv-c1', now - rx.lastData < 2000 ? '' : '· sin señal', now - rx.lastData >= 2000);
+    if (!rx.lastData2 || now - rx.lastData2 > 2000) pon('lv-c2', '· sin señal (el sensor no manda el canal 2)', true);
+    else if (q2 && q2.saturated) pon('lv-c2', '· en el límite: electrodo o cable suelto', true);
+    else if (q2 && q2.flat) pon('lv-c2', '· plana: revisa los electrodos', true);
+    else if (d && d.c2 === 0 && d.oc !== 1) pon('lv-c2', '· el atril usa solo el canal 1', true);
+    else if (q2) pon('lv-c2', '');
   }
 
   /* ===================================================================
@@ -471,10 +502,21 @@
    * Terapia en curso
    * =================================================================== */
   $('lv-pausa').addEventListener('click', () => sendCmd('p'));
+  // Esfuerzo manual: el atril se queda en modo de esfuerzo mientras el switch esté encendido
+  $('sw-manual').addEventListener('change', e => {
+    const on = e.target.checked;
+    if (!atril || !atril.manual || !(equipoListo() || sim)) { e.target.checked = !on; toast('El atril no responde. Revisa que esté encendido.'); return; }
+    atril.manual(on).then(ok => toast(ok ? (on ? 'Esfuerzo manual encendido: el atril se queda en modo de esfuerzo.' : 'Esfuerzo manual apagado.') : 'El atril no recibió la orden.'));
+  });
+  // Solo línea amarilla: oculta la onda verde de las dos gráficas (se recuerda en este celular)
+  $('sw-solo-rms').addEventListener('change', e => {
+    S.soloRms = e.target.checked; E.Store.saveSettings(S);
+    chart.soloRms = chart2.soloRms = S.soloRms;
+  });
   // Zoom de la gráfica: Auto (×1) y de ×2 en ×2 (se recuerda en este celular)
   const ZOOMS = [0.25, 0.5, 1, 2, 4, 8, 16];
   function ponerZoom(z) {
-    chart.zoom = z; S.zoom = z; E.Store.saveSettings(S);
+    chart.zoom = z; if (chart2) chart2.zoom = z; S.zoom = z; E.Store.saveSettings(S);
     $('zoom-auto').textContent = z === 1 ? 'Auto' : '×' + (z >= 1 ? z : '1/' + (1 / z));
     $('zoom-auto').classList.toggle('on', z === 1);
   }
@@ -491,6 +533,7 @@
     const senal = rec.rms; rec = null;
     fin.senal = senal;
     if (st && st.modo === 'SESION') sendCmd('p');
+    if (st && st.manual && atril && atril.manual) atril.manual(false);   // el esfuerzo manual no sigue después de la terapia
     renderEnd(); show('end');
   });
 
@@ -522,12 +565,14 @@
 
     const abajo = !!(st && st.modo === 'SESION' && st.abajo);
     const post = $('lv-postura');
-    post.className = 'postura ' + (st && st.modo === 'SESION' ? (abajo ? 'abajo' : 'arriba') : '');
-    post.textContent = st && st.modo === 'SESION' ? (abajo ? 'Cabeza abajo' : 'Cabeza arriba')
+    const manualOn = !!(st && st.modo === 'SESION' && st.manual);
+    // Reposo en amarillo y esfuerzo en verde
+    post.className = 'postura ' + (st && st.modo === 'SESION' ? (abajo && !manualOn ? 'abajo' : 'arriba') : '');
+    post.textContent = manualOn ? 'Esfuerzo (manual)' : st && st.modo === 'SESION' ? (abajo ? 'Reposo' : 'Esfuerzo')
       : st && st.modo === 'PAUSA' ? 'En pausa' : '—';
+    if (document.activeElement !== $('sw-manual') && st) $('sw-manual').checked = !!st.manual;
     $('lv-tiempo').textContent = clock(recTime());
-    $('lv-abajo').textContent = clock(rec ? rec.abajoS : 0);
-    $('lv-caidas').textContent = rec ? rec.caidas : 0;
+    $('lv-caidas').textContent = rec ? rec.acts.length : 0;   // esfuerzos detectados por el atril (el modo manual no cuenta)
     const cal = st && st.cal && st.cal.ok;
     $('lv-pie').textContent = (cal ? 'Calibración completada' : 'Falta calibrar') + ' · ' +
       (!senalVivo ? 'Señal en vivo apagada (Ajustes)' : emgConn.status === 'connected' || sim ? 'Señal disponible' : 'Sin señal del sensor');
@@ -544,6 +589,7 @@
       duracionS: t, umbralMV: rec.umbral, calibracion: rec.cal, recalibraciones: rec.recal, observaciones: '',
       resumen: {
         tiempoArribaS: arriba, tiempoAbajoS: abajo, caidas: rec.caidas, caidaMasLargaS: rec.maxAbajoS,
+        rmsIzqMV: rec.n0 ? Math.sqrt(rec.e0 / rec.n0) : null, rmsDerMV: rec.n1 ? Math.sqrt(rec.e1 / rec.n1) : null,
         pctArriba: t > 0 ? 100 * arriba / t : null, caidasMin: t > 0 ? rec.caidas / (t / 60) : null,
         duracionMin: t / 60
       },
@@ -557,9 +603,15 @@
       ['Tiempo con la cabeza erguida', clock(u.tiempoArribaS) + (u.pctArriba != null ? ' · ' + pct(u.pctArriba) : '')],
       ['Tiempo con la cabeza caída', clock(u.tiempoAbajoS)],
       ['Caídas de cabeza', String(u.caidas != null ? u.caidas : '—')],
-      ['Caída más larga', f1(u.caidaMasLargaS) + ' s'],
+      ['Lado más activo', ladoActivo(u)],
       ['Umbral de activación', f1(r.umbralMV) + ' mV']
     ];
+  }
+  // Lado más activo según el Arduino: A0 = izquierdo, A1 = derecho (actividad media de cada canal en la sesión)
+  function ladoActivo(u) {
+    const i = u.rmsIzqMV, d = u.rmsDerMV;
+    if (!(i > 0) || !(d > 0)) return '—';
+    return (i >= d ? 'Izquierdo' : 'Derecho') + ' · izq. ' + f1(i) + ' / der. ' + f1(d) + ' mV';
   }
   function pintarKpis(el, items) {
     el.innerHTML = items.map(() => '<div class="kpi"><span></span><b></b></div>').join('');
@@ -703,11 +755,11 @@
   function hojaSesion(r) {
     const u = res(r);
     return [['Fecha', fmtDateTime(r.fecha)], ['Fisioterapeuta responsable', r.fisio || ''],
-      ['Duración de la terapia', clock(r.duracionS)], ['Duración (minutos)', +(r.duracionS / 60).toFixed(2)],
+      ['Duración de la terapia', clock(r.duracionS)],
       ['Umbral de activación (mV)', r.umbralMV != null ? +(+r.umbralMV).toFixed(2) : ''],
-      ['Tiempo con la cabeza erguida', clock(u.tiempoArribaS)], ['Tiempo cabeza erguida (s)', u.tiempoArribaS != null ? +u.tiempoArribaS.toFixed(1) : ''],
+      ['Tiempo con la cabeza erguida', clock(u.tiempoArribaS)],
       ['% del tiempo con la cabeza erguida', u.pctArriba != null ? +u.pctArriba.toFixed(1) : ''],
-      ['Tiempo con la cabeza caída', clock(u.tiempoAbajoS)], ['Tiempo cabeza caída (s)', u.tiempoAbajoS != null ? +u.tiempoAbajoS.toFixed(1) : ''],
+      ['Tiempo con la cabeza caída', clock(u.tiempoAbajoS)],
       ['Número de caídas de cabeza', u.caidas != null ? u.caidas : ''], ['Caída más larga (s)', u.caidaMasLargaS != null ? +u.caidaMasLargaS.toFixed(1) : ''],
       ['Caídas por minuto', u.caidasMin != null ? +u.caidasMin.toFixed(2) : ''],
       ['Veces que se volvió a calibrar', r.recalibraciones || 0],
@@ -725,8 +777,8 @@
         filas: [['N.º', 'Inicio (s)', 'Duración (s)', 'Intensidad media (mV)']].concat(
           (r.episodios || []).map(a => [a.n, +a.inicioS.toFixed(1), +a.durS.toFixed(1), Math.round(a.rms)])), titulos: 1 }
     ];
-    if (senal && senal.length) hojas.push({ nombre: 'Señal', anchos: [12, 14, 14, 12],
-      filas: [['Tiempo (s)', 'Señal (mV)', 'Promedio (mV)', 'Cabeza caída']].concat(senal.map(f => [f[0], f[1], f[2], f[3] ? 1 : 0])), titulos: 1 });
+    if (senal && senal.length) hojas.push({ nombre: 'Señal', anchos: [12, 14, 14],
+      filas: [['Tiempo (s)', 'Señal (mV)', 'Promedio (mV)']].concat(senal.map(f => [f[0], f[1], f[2]])), titulos: 1 });
     E.xlsx(archivo(p, r.fecha.slice(0, 16).replace(/[:T]/g, '-')), hojas);
   }
   async function descargarSesion(s, p) {
@@ -776,12 +828,15 @@
 
   /* ---------- arranque ---------- */
   chart = new E.LiveChart($('live'), S.fs);
+  chart2 = new E.LiveChart($('live2'), S.fs);
+  chart.soloRms = chart2.soloRms = !!S.soloRms;
+  $('sw-solo-rms').checked = !!S.soloRms;
   chart.zoom = [0.25, 0.5, 1, 2, 4, 8, 16].includes(S.zoom) ? S.zoom : 1;
   ponerZoom(chart.zoom);
   progChart = new E.ProgressChart($('prog'), $('prog-tip'));
   initMusica();
   rebuildDsp();
-  (function frame() { if (view === 'live') chart.draw(); requestAnimationFrame(frame); })();
+  (function frame() { if (view === 'live') { chart.draw(); chart2.draw(); } requestAnimationFrame(frame); })();
   let tick = 0;
   setInterval(() => {
     const now = performance.now();

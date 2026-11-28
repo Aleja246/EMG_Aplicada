@@ -1,7 +1,38 @@
 
 // =====================================================================
-//  ASTRA - Firmware del atril (ESP32) v8.2 SIN LAPTOP (sonido + red ASTRA + pagina web)
+//  ASTRA - Firmware del atril (ESP32) v8.3 SIN LAPTOP (sonido + red ASTRA + pagina web)
 //  La senal sEMG controla los actuadores.
+// ---------------------------------------------------------------------
+//  v8.3 (editado a mano sobre el v8.2; si se vuelve a generar con
+//  herramientas/firmware/v8transformar.py, estos cambios se pierden):
+//   - El RMS alto es el ESFUERZO DE LEVANTAR la cabeza (ABAJO_ES_ACTIVIDAD = false).
+//   - PREMIO SOSTENIDO: cada esfuerzo detectado deja T_PREMIO_SOSTENIDO_MS (8 s)
+//     de luz arcoiris brillante, musica dinamica (lista ARRIBA) y estrellas
+//     lentas. Otro esfuerzo durante el premio vuelve a contar los 8 s.
+//   - REPOSO: estrellas rapidas, luz tenue y musica tranquila (lista ABAJO);
+//     tambien al encender, calibrando, en pausa o sin datos.
+//   - Estrellas a 600 / 1100 medios pasos/s (probadas con el eje de las estrellas).
+//   - En la pagina, "cabeza arriba" = tiempo en premio; los episodios siguen
+//     siendo los esfuerzos detectados, con su duracion real.
+//  v8.3-2C (DOS CANALES): lo UNICO que cambia es que reenvia a la pagina
+//   tambien la senal cruda del canal A1 del Arduino v5.3-AP-2C (paquetes
+//   0xAA 0x56). La calibracion, la deteccion, el premio sostenido, las
+//   estrellas, la luz y la musica son exactamente los del v8.3: siguen usando
+//   el RMS que llega por el opto (el Arduino manda ahi el promedio de A0 y A1).
+//  v8.3-2C MUSICA ALEATORIA: /01/001-006 = canciones DINAMICAS (premio,
+//   esfuerzo) y /01/007-012 = canciones de REPOSO. En cada cambio suena una
+//   cancion distinta de su grupo, en orden aleatorio, y no se repite ninguna
+//   hasta que sonaron las 6 (luego se vuelven a barajar). La pagina ya no
+//   elige las canciones (solo el volumen).
+//   El manejo del DFPlayer (comandos, tiempos, fin de pista y aviso ADVERT) es
+//   EXACTAMENTE el del v8.3 premio sostenido; solo cambia que cancion se pide.
+//  v8.3-2C AJUSTES DE LA PAGINA:
+//   - ESFUERZO MANUAL: un switch de la pagina deja el sistema en el modo de
+//     esfuerzo (premio: luz, musica dinamica y estrellas lentas) mientras este
+//     encendido, aunque no haya contraccion. Al apagarlo vuelve a lo normal.
+//   - CANCIONES: por cada grupo la pagina elige "aleatorio" (asi arranca
+//     siempre) o una cancion fija (esfuerzo 001-006, reposo 007-012).
+//  Lo de abajo describe el v8.2; donde no coincida, manda esta nota.
 // ---------------------------------------------------------------------
 //  Entrada: el Arduino UNO R4 (arduino_emg_ap.ino) manda por el
 //  opto, cada 100 ms, una linea con el RMS en milivoltios ("640\n").
@@ -159,7 +190,7 @@ const char *NOMBRE_ORDEN_P[N_ORDENES_P] = {"medio paso, IN1 IN3 IN2 IN4", "medio
   "paso completo, IN1 IN4 IN2 IN3"};
 int ordenP = ORDEN_PLANETAS;
 AccelStepper *planetas = &planetasOrden[ORDEN_PLANETAS];
-// Estrellas: paso completo, orden IN1, IN3, IN2, IN4 (igual que motor_endstop.ino)
+// Estrellas: medio paso (HALF4WIRE), orden IN1, IN3, IN2, IN4 (igual que motor_endstop.ino)
 AccelStepper estrellas(AccelStepper::HALF4WIRE, 18, ORDEN_B_ESTRELLAS ? 17 : 16, ORDEN_B_ESTRELLAS ? 16 : 17, 4, false);
 
 const int PIN_ROJO  = 25;   // LEDR -> ULN2803 I1 + I2
@@ -184,9 +215,10 @@ const long MUY_LEJOS       = 1000000L;   // objetivo "infinito": gira hasta pisa
 const int  V_HOMING_E      = 200;        // pasos completos/s al buscar el microswitch
                                          // (= los 400 medios pasos/s del arranque de la V3)
 const long HOMING_MAX_PASOS = 20000;     // si no lo encuentra en estos pasos, sigue sin el
-// Velocidades en pasos completos por segundo (el 28BYJ-48 aguanta hasta ~600-700)
-const int  V_ESTRELLAS_RAPIDO = 1000;  // con la CABEZA ABAJO
-const int  V_ESTRELLAS_LENTO  = 600;  // con la CABEZA ARRIBA, calibrando o sin datos
+// Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
+// v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
+const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
+const int  V_ESTRELLAS_LENTO  = 600;   // durante el PREMIO (para seguirlas), calibrando o sin datos
 const int  ACELERACION   = 1500;    // pasos/s^2: que tan rapido arranca, frena y cambia de sentido
 const int  V_PLANETAS    = 400;    // pasos/s (~1.8 rpm, una vuelta del eje en ~34 s). Hasta ~400 si quieres mas rapido
 const int  ACEL_PLANETAS = 200;    // pasos/s^2: arranque suave del lazy susan
@@ -205,6 +237,10 @@ const float UMBRAL_OFF_FACTOR = 0.6f; // histeresis relativa a la media basal
 const unsigned long T_CONFIRMAR = 300;  // ms sobre/bajo el umbral para cambiar de estado
 const unsigned long HOLGURA_MS  = 50;   // tolera que un bloque llegue unos ms antes (300 ms = 4 bloques seguidos)
 const unsigned long T_PREMIO    = 1000; // ms sostenidos para el sonido de activacion
+// v8.3: el premio (luz, musica y estrellas lentas) dura esto despues de cada esfuerzo
+// detectado. 8-10 s es lo que usan los programas de respuestas de cabeza con
+// microinterruptores (Lancioni et al., 2014). Se puede ajustar de 3000 a 10000.
+const unsigned long T_PREMIO_SOSTENIDO_MS = 8000;
 const unsigned long WATCHDOG_MS = 500;  // sin datos por mas de esto -> todo se detiene
 const int   N_MEDIANA           = 5;    // la senal que se compara es la MEDIANA de los ultimos
                                         // 5 bloques (0.5 s): quita los saltos sueltos del ruido
@@ -220,19 +256,20 @@ const int VOLUMEN    = 15;         // 0 a 30
 const unsigned long PAUSA_SONIDO = 3000;  // ms minimos entre sonidos
 // Musica: SIEMPRE sonando desde el encendido (arranque, calibracion y sesion).
 // Solo se detiene con el PARO. MicroSD (FAT32):
-//   /01/001.mp3 ... /01/006.mp3   canciones
+//   /01/001.mp3 ... /01/012.mp3   canciones
 //   /ADVERT/0001.mp3               aviso "subio la cabeza"
-// Hay DOS listas de 3 pistas (numero de archivo dentro de /01):
-//   CABEZA ABAJO  -> pistasAbajo   (por defecto 004, 005, 006)
-//   CABEZA ARRIBA -> pistasArriba  (por defecto 001, 002, 003)
-// Al cambiar la cabeza de posicion, pasa a la SIGUIENTE pista de la otra lista.
-// Cuando una pista termina, sigue la siguiente de la misma lista.
+// v8.3-2C: DOS grupos de 6 pistas (numero de archivo dentro de /01):
+//   DINAMICAS (esfuerzo / premio) -> pistasArriba = 001 ... 006
+//   REPOSO                        -> pistasAbajo  = 007 ... 012
+// Cada grupo se toca en orden ALEATORIO sin repetir: suenan las 6 y luego se
+// vuelven a barajar (la primera nueva nunca es la ultima que sono).
+// Al cambiar de estado, suena la SIGUIENTE pista (aleatoria) del otro grupo.
+// Cuando una pista termina, sigue la siguiente (aleatoria) del mismo grupo.
 // Cada vez que SUBE la cabeza suena /ADVERT/0001.mp3 encima de la musica y, al
 // terminar, el DFPlayer continua la pista que estaba sonando.
-// PAGINA WEB: la pagina elige las 3 pistas de cada lista; el atril llama a
-// configurarPistas() y las guarda en su memoria (ver aplicarMusica()).
+// v8.3-2C: la pagina ya NO elige las pistas (las ordenes "M ..." se ignoran).
 const int CARPETA_MUSICA   = 1;     // carpeta /01
-const int PISTAS_POR_LISTA = 3;
+const int PISTAS_POR_LISTA = 6;
 const int PISTA_AVISO      = 1;     // /ADVERT/0001.mp3
 const unsigned long AVISO_MAX_MS = 10000;   // duracion maxima del aviso (si el DFPlayer no avisa el final)
 const unsigned long T_ABAJO_MIN_MS  = 1000;  // la cabeza debe haber estado abajo al menos esto
@@ -248,12 +285,12 @@ const float BRILLO_MIN_FRAC      = 0.15;   // brillo con la cabeza arriba (fracc
 //           en color lila; al contraer esperan 1.5 s y bajan rapido.
 //   false = CONTRAER: la logica original del documento.
 const bool PREMIO_AL_RELAJAR = true;     // (se conserva; lo que manda ahora es ABAJO_ES_ACTIVIDAD)
-// Con los semiespinosos, al BAJAR la cabeza el musculo trabaja para sostenerla,
-// asi que el RMS SUBE: RMS sobre el umbral = CABEZA ABAJO.
-// Si en otro montaje resulta al reves, pon false (o escribe x en el monitor).
-const bool ABAJO_ES_ACTIVIDAD = true;
+// v8.3: en las pruebas del equipo el RMS del semiespinoso SUBE al LEVANTAR la
+// cabeza (picos breves). RMS sobre el umbral = esfuerzo de levantar = CABEZA ARRIBA.
+// true = la interpretacion anterior (RMS alto = cabeza abajo); x lo invierte en vivo.
+const bool ABAJO_ES_ACTIVIDAD = false;
 const int  LILA_R = 80, LILA_G = 0, LILA_B = 128;   // color del premio al relajar (0..128)
-const unsigned long T_BRILLO_RELAJADO = 2000;      // ms con la cabeza abajo hasta el maximo (luz y estrellas)
+const unsigned long T_BRILLO_RELAJADO = 2000;      // ms para llegar al maximo: la luz al empezar el premio, las estrellas al volver al reposo
 
 const bool USAR_PARO = false;      // pon true cuando el divisor del paro (R6, R7) este conectado
 const bool EMG_INVERTIDO = false;  // pon true si el opto invierte (aviso "!! Llegan bytes ...")
@@ -269,7 +306,7 @@ const unsigned long CORTE_LINEA_MS = 50;  // una linea con un hueco mayor a esto
 #define ASTRA_RED   "ASTRA"
 #endif
 #ifndef ASTRA_CLAVE
-#define ASTRA_CLAVE "CAMBIA-ESTA-CLAVE"   // 8 a 63 caracteres
+#define ASTRA_CLAVE "astra2026"   // 8 a 63 caracteres
 #endif
 const bool USAR_WIFI = true;              // false = atril sin red (igual que antes)
 const char *RED_SSID  = ASTRA_RED;
@@ -279,7 +316,7 @@ const int  MAX_EQUIPOS_RED = 5;           // el Arduino + hasta 4 celulares o co
 const int  MAX_PAGINAS = 3;               // paginas abiertas a la vez (las mas viejas se cierran)
 const uint16_t PUERTO_ARDUINO = 9001;     // senal cruda del Arduino
 const uint16_t PUERTO_AVISO   = 9999;     // aviso UDP "aqui esta ASTRA" (el Arduino tambien tiene la IP fija)
-const char *VERSION_ATRIL = "8.2";
+const char *VERSION_ATRIL = "8.3-2C";
 
 // ======================================================================
 enum Modo { ARRANQUE, CALIBRANDO, SESION, PAUSA, PARO };
@@ -295,6 +332,10 @@ long pasosHoming = 0;
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
+bool hayEsfuerzo = false;            // v8.3: ya hubo al menos un esfuerzo en esta sesion
+volatile bool esfuerzoManual = false; // v8.3-2C: switch de la pagina: modo esfuerzo sostenido a mano
+unsigned long tUltimoEsfuerzo = 0;   // v8.3: cuando se detecto el ultimo esfuerzo
+bool esfuerzoAntes = false;          // v8.3: para notar el cambio premio <-> reposo
 bool cambiarCancion = false;         // la cabeza acaba de SUBIR: falta tocar el aviso ADVERT
 unsigned long tInicioAbajo = 0, tUltimoCambioCancion = 0;
 
@@ -369,10 +410,12 @@ float luzR = 0, luzG = 0, luzB = 0;
 float faseColor = 0;                // 0..1, posicion en la rueda de colores
 bool musicaSonando = false;
 int cancion = 4;                    // archivo de /01 que esta sonando (001..255)
-// Listas de musica (las podra cambiar la pagina web con configurarPistas)
-int pistasAbajo[PISTAS_POR_LISTA]  = {4, 5, 6};   // v8.2: /01/004, 005, 006 con la CABEZA ABAJO
-int pistasArriba[PISTAS_POR_LISTA] = {1, 2, 3};   // v8.2: /01/001, 002, 003 con la CABEZA ARRIBA
-int idxAbajo = -1, idxArriba = -1;  // posicion en cada lista (-1 = aun no suena)
+// v8.3-2C: grupos fijos de 6 canciones, tocados en orden aleatorio sin repetir
+int pistasAbajo[PISTAS_POR_LISTA]  = {7, 8, 9, 10, 11, 12};   // REPOSO:    /01/007 ... 012
+int pistasArriba[PISTAS_POR_LISTA] = {1, 2, 3, 4, 5, 6};      // DINAMICAS: /01/001 ... 006
+int ordenAbajo[PISTAS_POR_LISTA], ordenArriba[PISTAS_POR_LISTA];   // orden barajado de cada grupo
+int idxAbajo = -1, idxArriba = -1;  // posicion en cada orden (-1 = aun no suena)
+int fijaAbajo = 0, fijaArriba = 0;  // v8.3-2C: cancion fija elegida en la pagina (0 = aleatorio, al encender)
 bool listaAbajoSonando = false;     // que lista esta sonando
 bool pistaTerminada = false;        // el DFPlayer aviso que termino la pista
 bool avisoSonando = false;          // esta sonando /ADVERT/0001.mp3
@@ -466,7 +509,19 @@ bool datosOK() {
 }
 
 // CABEZA ABAJO segun el estado del EMG (ver ABAJO_ES_ACTIVIDAD)
-bool cabezaAbajo() { return abajoEsActividad ? activo : !activo; }
+// v8.3: el esfuerzo sigue vigente T_PREMIO_SOSTENIDO_MS despues de cada deteccion
+bool enEsfuerzo() {
+  if (esfuerzoManual && modo == SESION) return true;   // v8.3-2C: modo manual de la pagina
+  return activo || (hayEsfuerzo && millis() - tUltimoEsfuerzo < T_PREMIO_SOSTENIDO_MS);
+}
+bool cabezaAbajo() { return abajoEsActividad ? enEsfuerzo() : !enEsfuerzo(); }
+
+// v8.3: tCambioCabeza cambia solo cuando cambia lo que se ve (premio <-> reposo):
+// no al terminar el pico de EMG ni con un esfuerzo nuevo durante el premio.
+void actualizarCambioCabeza() {
+  bool e = enEsfuerzo();
+  if (e != esfuerzoAntes) { esfuerzoAntes = e; tCambioCabeza = millis(); }
+}
 
 // Comando directo al DFPlayer (10 bytes). No espera respuesta, asi los
 // motores nunca se detienen esperando al reproductor.
@@ -489,43 +544,38 @@ void sonar(int pista) {
   pistaPendiente = 0;
 }
 
-// ---------------- Configuracion de las listas de musica ----------------
-// Para la PAGINA WEB: cambia las 3 pistas de una lista (numero de archivo en /01,
-// de 1 a 255). abajo = true -> lista de CABEZA ABAJO; false -> CABEZA ARRIBA.
-// El cambio se oye en la siguiente pista de esa lista. Devuelve false si algun
-// numero no es valido (y no cambia nada).
-bool configurarPistas(bool abajo, int p1, int p2, int p3) {
-  int nuevas[PISTAS_POR_LISTA] = {p1, p2, p3};
-  for (int k = 0; k < PISTAS_POR_LISTA; k++) if (nuevas[k] < 1 || nuevas[k] > 255) return false;
-  int *lista = abajo ? pistasAbajo : pistasArriba;
-  for (int k = 0; k < PISTAS_POR_LISTA; k++) lista[k] = nuevas[k];
-  Log.printf(">> Lista CABEZA %s: %03d, %03d, %03d\n", abajo ? "ABAJO" : "ARRIBA", p1, p2, p3);
-  return true;
+// ---------------- Musica aleatoria (v8.3-2C) ----------------
+// Baraja el orden de un grupo (Fisher-Yates con el generador del ESP32).
+// La primera del nuevo orden nunca es la que acaba de sonar.
+void barajar(int *orden, const int *pistas, int ultima) {
+  for (int k = 0; k < PISTAS_POR_LISTA; k++) orden[k] = pistas[k];
+  for (int k = PISTAS_POR_LISTA - 1; k > 0; k--) {
+    int j = (int)(esp_random() % (uint32_t)(k + 1));
+    int t = orden[k]; orden[k] = orden[j]; orden[j] = t;
+  }
+  if (orden[0] == ultima) { int j = 1 + (int)(esp_random() % (PISTAS_POR_LISTA - 1)); int t = orden[0]; orden[0] = orden[j]; orden[j] = t; }
 }
 
-// Listas guardadas en la memoria del ESP32 (las eligio la pagina)
+// Solo el volumen se guarda en la memoria del ESP32 (las pistas ya son fijas)
 void cargarListas() {
-  uint8_t a[PISTAS_POR_LISTA], b[PISTAS_POR_LISTA];
   prefs.begin("astra", false);
-  size_t na = prefs.getBytes("abajo", a, sizeof a), nb = prefs.getBytes("arriba", b, sizeof b);
   volumen = constrain((int)prefs.getUChar("vol", VOLUMEN), 0, 30);
   prefs.end();
-  if (na == sizeof a && a[0] && a[1] && a[2]) for (int k = 0; k < PISTAS_POR_LISTA; k++) pistasAbajo[k] = a[k];
-  if (nb == sizeof b && b[0] && b[1] && b[2]) for (int k = 0; k < PISTAS_POR_LISTA; k++) pistasArriba[k] = b[k];
+  barajar(ordenAbajo, pistasAbajo, 0);
+  barajar(ordenArriba, pistasArriba, 0);
 }
 
-void guardarLista(bool abajo) {
-  uint8_t v[PISTAS_POR_LISTA];
-  for (int k = 0; k < PISTAS_POR_LISTA; k++) v[k] = (uint8_t)(abajo ? pistasAbajo : pistasArriba)[k];
-  prefs.begin("astra", false);
-  prefs.putBytes(abajo ? "abajo" : "arriba", v, sizeof v);
-  prefs.end();
-}
-
-// Pedido de la pagina: cambia, guarda y, si esa lista es la que suena, empieza ya con ella
+// v8.3-2C: la pagina elige por grupo "aleatorio" (p = 0) o una cancion fija de ese grupo.
+// No se guarda: al encender siempre empieza aleatorio. Si ese grupo es el que suena, cambia ya.
 void aplicarMusica(const PedidoMusica &m) {
-  if (!configurarPistas(m.abajo, m.p[0], m.p[1], m.p[2])) return;
-  guardarLista(m.abajo);
+  int p = m.p[0];
+  const int *pistas = m.abajo ? pistasAbajo : pistasArriba;
+  bool valida = p == 0;
+  for (int k = 0; k < PISTAS_POR_LISTA; k++) if (pistas[k] == p) valida = true;
+  if (!valida) return;
+  (m.abajo ? fijaAbajo : fijaArriba) = p;
+  if (p) Log.printf(">> Musica de %s: cancion fija /%02d/%03d.mp3\n", m.abajo ? "reposo" : "esfuerzo", CARPETA_MUSICA, p);
+  else   Log.printf(">> Musica de %s: aleatoria\n", m.abajo ? "reposo" : "esfuerzo");
   if (musicaSonando && (bool)m.abajo == listaAbajoSonando) reiniciarLista = true;
 }
 
@@ -540,19 +590,29 @@ void aplicarVolumen(int v) {
   Log.printf(">> Volumen: %d de 30\n", volumen);
 }
 
-// Toca una pista de la lista de cabeza abajo / arriba (carpeta /01).
-// avanzar = true: la siguiente de la lista; false: la que tocaba (o la primera).
+// Toca una pista del grupo de REPOSO (abajo) o DINAMICAS (arriba), carpeta /01.
+// avanzar = true: la siguiente del orden aleatorio; false: la que tocaba (o la primera).
+// v8.3-2C: al terminar las 6 se vuelven a barajar.
 void tocarLista(bool abajo, bool avanzar) {
   int &idx = abajo ? idxAbajo : idxArriba;
-  if (avanzar || idx < 0) idx = (idx + 1) % PISTAS_POR_LISTA;
-  cancion = (abajo ? pistasAbajo : pistasArriba)[idx];
+  int *orden = abajo ? ordenAbajo : ordenArriba;
+  if (avanzar || idx < 0) {
+    idx++;
+    if (idx >= PISTAS_POR_LISTA) {                 // ya sonaron las 6: se vuelven a barajar
+      barajar(orden, abajo ? pistasAbajo : pistasArriba, orden[PISTAS_POR_LISTA - 1]);
+      idx = 0;
+    }
+  }
+  cancion = orden[idx];
+  int fija = abajo ? fijaAbajo : fijaArriba;          // v8.3-2C: cancion fija elegida en la pagina
+  if (fija) cancion = fija;
   listaAbajoSonando = abajo;
   dfEnviar(0x0F, (CARPETA_MUSICA << 8) | cancion);   // carpeta + archivo
   musicaSonando = true;
   pistaTerminada = false;
   avisoSonando = false;
   ultimoCmdMusica = millis();
-  Log.printf("   >> Musica (cabeza %s): /%02d/%03d.mp3\n", abajo ? "ABAJO" : "arriba", CARPETA_MUSICA, cancion);
+  Log.printf("   >> Musica (%s): /%02d/%03d.mp3\n", abajo ? "reposo" : "dinamica", CARPETA_MUSICA, cancion);
 }
 
 // Lee las respuestas del DFPlayer: solo interesa "termino una pista" (0x3D).
@@ -642,8 +702,7 @@ void imprimirCalibracion() {
 // Imprime una linea por activacion: sirve para la tabla de resultados.
 void terminarActivacion(unsigned long fin) {
   if (activo) {
-    activo = false;
-    tCambioCabeza = millis();          // cambia de cabeza abajo <-> arriba
+    activo = false;                    // v8.3: el premio sigue hasta T_PREMIO_SOSTENIDO_MS
     unsigned long dur = fin - tInicioActivo;
     tiempoActivoTotal += dur;
     float rmsMedio = nRmsAct ? sumaRmsAct / nRmsAct : 0;
@@ -720,6 +779,7 @@ void aplicarSensibilidad(int n) {
 
 void iniciarCalibracion() {
   cerrarActivacion();
+  hayEsfuerzo = false;                        // v8.3: sin premio pendiente
   modo = CALIBRANDO;
   tCal = millis();
   nReposo = 0;
@@ -735,11 +795,14 @@ void iniciarSesion() {
   modo = SESION;
   activo = false;
   tSobre = tBajo = 0;
+  hayEsfuerzo = false; esfuerzoAntes = false;   // v8.3
   tCambioCabeza = millis();
   abajoAntes = cabezaAbajo();              // empezar la sesion no cambia la cancion
   cambiarCancion = false;
   Log.println();
-  Log.println(">> SESION: cabeza abajo = estrellas rapidas, luz brillante y colores rapidos.");
+  Log.printf(">> SESION: esfuerzo de levantar = premio de %lu s (luz arcoiris, musica dinamica, estrellas lentas).\n",
+             T_PREMIO_SOSTENIDO_MS / 1000);
+  Log.println(">>         reposo = estrellas rapidas, luz tenue y musica tranquila.");
 }
 
 void terminarCalibracion() {
@@ -834,7 +897,7 @@ void procesarRms(int mv) {
         activo = true;
         baseAct = nivelArribaActual(); uOnAct = uOnAhora; picoAct = rmsSuave;   // v8.2
         tInicioActivo = tSobre;
-        tCambioCabeza = ahora;                             // cambia de cabeza abajo <-> arriba
+        hayEsfuerzo = true; tUltimoEsfuerzo = ahora;       // v8.3: empieza (o se renueva) el premio
         nActivaciones++;
         tBajo = 0;
       }
@@ -1025,7 +1088,10 @@ void actualizarModo() {
   }
   if (avisoSonando && ahora - tAviso >= AVISO_MAX_MS) avisoSonando = false;
   if (ahora - ultimoCmdMusica >= 300 && (long)(ahora - tMusicaLista) >= 0) {  // tiempo entre comandos
-    bool quiereAbajo = (modo == SESION && ok && cabezaAbajo());
+    // v8.3: la lista del premio solo suena en sesion, durante el premio. En reposo,
+    // al encender, calibrando, en pausa o sin datos suena la lista tranquila.
+    bool premioMusica = (modo == SESION && ok && enEsfuerzo());
+    bool quiereAbajo = premioMusica ? abajoEsActividad : !abajoEsActividad;
     if (modo == PARO) {
       if (musicaSonando) { dfEnviar(0x16, 0); musicaSonando = false; ultimoCmdMusica = ahora; }
       cambiarCancion = avisoSonando = pistaTerminada = false;
@@ -1039,8 +1105,7 @@ void actualizarModo() {
       tocarLista(quiereAbajo, true);             // cambio de cabeza: siguiente pista de la otra lista
     } else if (reiniciarLista && !avisoSonando) {
       reiniciarLista = false;                    // la pagina cambio la lista que suena: empieza con la nueva
-      (listaAbajoSonando ? idxAbajo : idxArriba) = -1;
-      tocarLista(listaAbajoSonando, false);
+      tocarLista(listaAbajoSonando, true);
     } else if (pistaTerminada) {
       tocarLista(listaAbajoSonando, true);       // termino la pista: siguiente de la misma lista
     } else if (cambiarCancion && ahora - ultimoCmdMusica >= 600) {
@@ -1061,10 +1126,10 @@ void actualizarModo() {
   leerDFPlayer();
 }
 
-// Velocidad de las estrellas: CABEZA ABAJO acelera hasta V_ESTRELLAS_RAPIDO en
-// T_BRILLO_RELAJADO. Cabeza arriba, calibrando o sin datos: lento.
+// v8.3: Velocidad de las estrellas. En REPOSO aceleran hasta V_ESTRELLAS_RAPIDO en
+// T_BRILLO_RELAJADO. Durante el PREMIO, calibrando o sin datos: lento.
 float velEstrellas() {
-  if (modo == SESION && datosOK() && cabezaAbajo()) {
+  if (modo == SESION && datosOK() && !enEsfuerzo()) {
     float k = min((float)(millis() - tCambioCabeza) / T_BRILLO_RELAJADO, 1.0f);
     float v = V_ESTRELLAS_LENTO + (V_ESTRELLAS_RAPIDO - V_ESTRELLAS_LENTO) * k;
     return 50.0f * (int)(v / 50.0f);   // en escalones de 50 pasos/s
@@ -1160,8 +1225,8 @@ void actualizarLuz() {
     case SESION:
       if (!datosOK())               { r = 40; g = 10; }             // ambar: sin senal
       else {
-        // k = 0 con actividad; sube de 0 a 1 en los primeros 5 s por debajo del umbral
-        float k = cabezaAbajo() ? min((float)(ahora - tCambioCabeza) / T_BRILLO_RELAJADO, 1.0f) : 0.0f;
+        // v8.3: k sube de 0 a 1 en T_BRILLO_RELAJADO al empezar el premio; 0 en reposo
+        float k = enEsfuerzo() ? min((float)(ahora - tCambioCabeza) / T_BRILLO_RELAJADO, 1.0f) : 0.0f;
         float periodo = PERIODO_COLOR_LENTO + (PERIODO_COLOR_RAPIDO - PERIODO_COLOR_LENTO) * k;
         faseColor += 20.0f / periodo;              // cambia de color mas rapido al relajar
         if (faseColor >= 1.0f) faseColor -= 1.0f;
@@ -1279,11 +1344,14 @@ void armarEstado(uint32_t &sb, uint32_t &sa, uint32_t &sl) {
   ja(",\"k\":%.1f,\"margen\":%.1f,\"rel\":%.2f,\"sens\":%d,\"koff\":%.2f,\"uon\":%.1f,\"uoff\":%.1f,\"pocos\":%d,\"inestable\":%d}",
      umbralK, MARGEN_MIN_MV, margenRel, sensibilidad, UMBRAL_OFF_FACTOR, umbralOn, umbralOff, calPocos ? 1 : 0, calInestable ? 1 : 0);
   ja(",\"uAhora\":%.1f,\"uSuelta\":%.1f,\"arriba\":%.1f", (float)uAhoraPub, (float)uSueltaPub, (float)arribaPub);   // v8.2
+  ja(",\"manual\":%d", esfuerzoManual ? 1 : 0);   // v8.3-2C
   ja(",\"sid\":%d,\"nAct\":%d,\"tAct\":%.1f,\"tSes\":%.1f,\"velE\":%.0f,\"cancion\":%d,\"orden\":%d,\"malas\":%lu,\"rssi\":0",
      sesionId, nActivaciones, tiempoActivoTotal / 1000.0f, msSesion / 1000.0f, velE, cancion, ordenP,
      lineasMalas);
-  ja(",\"musica\":{\"carpeta\":%d,\"abajo\":[%d,%d,%d],\"arriba\":[%d,%d,%d],\"sonando\":%d,\"lista\":\"%s\",\"pista\":%d,\"aviso\":%d,\"avisoPista\":%d,\"vol\":%d}",
-     CARPETA_MUSICA, pistasAbajo[0], pistasAbajo[1], pistasAbajo[2], pistasArriba[0], pistasArriba[1], pistasArriba[2],
+  ja(",\"musica\":{\"carpeta\":%d,\"abajo\":[%d,%d,%d,%d,%d,%d],\"arriba\":[%d,%d,%d,%d,%d,%d],\"aleatoria\":1,\"fijaAbajo\":%d,\"fijaArriba\":%d,\"sonando\":%d,\"lista\":\"%s\",\"pista\":%d,\"aviso\":%d,\"avisoPista\":%d,\"vol\":%d}",
+     CARPETA_MUSICA, pistasAbajo[0], pistasAbajo[1], pistasAbajo[2], pistasAbajo[3], pistasAbajo[4], pistasAbajo[5],
+     pistasArriba[0], pistasArriba[1], pistasArriba[2], pistasArriba[3], pistasArriba[4], pistasArriba[5],
+     fijaAbajo, fijaArriba,
      musicaSonando ? 1 : 0, listaAbajoSonando ? "abajo" : "arriba", cancion, avisoSonando ? 1 : 0, PISTA_AVISO, volumen);
   ja(",\"bn\":%lu,\"b\":[", (unsigned long)nb);
   for (uint32_t i = 0; i < nb - b0; i++) ja(i ? ",[%ld,%.1f,%d]" : "[%ld,%.1f,%d]", (long)br[i], bm[i], bf[i]);
@@ -1303,7 +1371,7 @@ void lineaDelServidor(const char *l) {
   } else if (l[0] == 'M' && l[1] == ' ') {
     char lista[8]; int a = 0, b = 0, c = 0;
     if (sscanf(l + 2, "%7s %d,%d,%d", lista, &a, &b, &c) == 4 && (!strcmp(lista, "abajo") || !strcmp(lista, "arriba")) &&
-        a >= 1 && a <= 255 && b >= 1 && b <= 255 && c >= 1 && c <= 255) {
+        a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255) {   // v8.3-2C: 0 = aleatorio
       PedidoMusica m = {(uint8_t)(!strcmp(lista, "abajo") ? 1 : 0), {(uint8_t)a, (uint8_t)b, (uint8_t)c}};
       if (colaMusica) xQueueSend(colaMusica, &m, 0);
     }
@@ -1514,6 +1582,10 @@ void mensajeDePagina(httpd_req_t *req, const char *m) {
     const char *v = valorDe(m, "on");
     if (!v) return;
     senalPedida = !strncmp(v, "true", 4) || *v == '1';
+  } else if (!strcmp(tipo, "manual")) {            // v8.3-2C: switch de esfuerzo manual
+    const char *v = valorDe(m, "on");
+    if (!v) return;
+    esfuerzoManual = !strncmp(v, "true", 4) || *v == '1';
   } else if (!strcmp(tipo, "volumen")) {
     const char *v = valorDe(m, "v");
     if (!v || *v < '0' || *v > '9') return;
@@ -1622,10 +1694,12 @@ bool iniciarServidorWeb() {
   return true;
 }
 
-// ---------- Senal del Arduino: paquetes 0xAA 0x55 (datos) y 0xAA 0x57 (diagnostico) ----------
-static uint8_t pend[1024];          // bytes recibidos sin procesar
+// ---------- Senal del Arduino: paquetes 0xAA 0x55 (datos A0), 0xAA 0x56 (datos A1) y 0xAA 0x57 (diagnostico) ----------
+// v8.3-2C: el Arduino v5.3-AP-2C manda tambien el canal A1 (0x56, mismo formato). Se reenvia
+// a la pagina igual que el de A0; los motores siguen usando SOLO el RMS del opto.
+static uint8_t pend[2048];          // bytes recibidos sin procesar (v8.3-2C: el doble, dos canales)
 static int npend = 0;
-static uint8_t emgOut[1400];        // paquetes validos para la pagina
+static uint8_t emgOut[2800];        // paquetes validos para la pagina (v8.3-2C: el doble)
 static int nEmgOut = 0;
 static int ultimoSeq = -1;
 
@@ -1633,18 +1707,21 @@ void procesarArduino() {
   int i = 0;
   while (i + 4 <= npend) {
     if (pend[i] != 0xAA) { i++; bytesMalos++; continue; }
-    if (pend[i + 1] == 0x55) {
+    if (pend[i + 1] == 0x55 || pend[i + 1] == 0x56) {   // v8.3-2C: 0x56 = canal A1
+      bool a0 = pend[i + 1] == 0x55;
       int n = pend[i + 3], largo = 4 + 2 * n + 1;
       if (n == 0 || n > 64) { i++; bytesMalos++; continue; }
       if (i + largo > npend) break;
       uint8_t chk = 0;
       for (int k = i + 2; k < i + largo - 1; k++) chk ^= pend[k];
       if (chk != pend[i + largo - 1]) { i++; bytesMalos++; continue; }
-      int seq = pend[i + 2];
-      if (ultimoSeq >= 0) perdidosArduino += (uint8_t)(seq - ultimoSeq - 1);
-      ultimoSeq = seq;
-      muestrasArduino += n; paquetesArduino++;
-      if (nEmgOut + largo > (int)sizeof emgOut) nEmgOut = 0;   // no deberia pasar: se manda cada 40 ms
+      if (a0) {                                  // la cuenta de muestras y perdidas sigue siendo la de A0
+        int seq = pend[i + 2];
+        if (ultimoSeq >= 0) perdidosArduino += (uint8_t)(seq - ultimoSeq - 1);
+        ultimoSeq = seq;
+        muestrasArduino += n; paquetesArduino++;
+      }
+      if (nEmgOut + largo > (int)sizeof emgOut) nEmgOut = 0;   // no deberia pasar: se manda cada 40 ms o al pasar de 2000
       memcpy(emgOut + nEmgOut, pend + i, largo);
       nEmgOut += largo;
       i += largo;
@@ -1723,7 +1800,7 @@ void tareaRed(void *) {
         if (quiero) ultimoSeq = -1;               // la senal vuelve a empezar: ese salto de numeracion no es perdida
       }
     }
-    if (nEmgOut && (ahora - tEmg >= 40 || nEmgOut > 1000)) {   // senal: tandas de ~40 ms
+    if (nEmgOut && (ahora - tEmg >= 40 || nEmgOut > 2000)) {   // senal: tandas de ~40 ms (v8.3-2C: dos canales)
       tEmg = ahora;
       mandar(HTTPD_WS_TYPE_BINARY, emgOut, nEmgOut, 8);
       nEmgOut = 0;
@@ -1761,7 +1838,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.println("=== ASTRA - atril v8.2 (sonido + red ASTRA + pagina en 192.168.4.1) ===");
+  Serial.println("=== ASTRA - atril v8.3 (sonido + red ASTRA + pagina en 192.168.4.1) ===");
 
   analogWrite(PIN_ROJO, 0);
   analogWrite(PIN_VERDE, 0);
@@ -1779,9 +1856,8 @@ void setup() {
   Serial1.begin(9600, SERIAL_8N1, DF_RX, DF_TX);     // DFPlayer
   // El volumen se manda 2 s despues (iniciarArranque), sin detener el arranque
 
-  cargarListas();                                     // las listas que eligio la pagina
-  Serial.printf(">> Musica: cabeza ABAJO %03d %03d %03d | cabeza ARRIBA %03d %03d %03d\n",
-                pistasAbajo[0], pistasAbajo[1], pistasAbajo[2], pistasArriba[0], pistasArriba[1], pistasArriba[2]);
+  cargarListas();                                     // volumen guardado + primer orden aleatorio
+  Serial.println(">> Musica aleatoria: DINAMICAS /01/001-006 (esfuerzo) | REPOSO /01/007-012");
   idArranque = (uint32_t)random(1, 2000000000);
   colaCmd = xQueueCreate(16, sizeof(char));
   colaMusica = xQueueCreate(4, sizeof(PedidoMusica));
@@ -1808,6 +1884,7 @@ void loop() {
   revisarBoot();
   revisarParo();
   actualizarModo();
+  actualizarCambioCabeza();   // v8.3
   moverEstrellas();
   moverPlanetas();
   actualizarLuz();
