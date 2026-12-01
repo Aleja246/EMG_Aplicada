@@ -38,12 +38,13 @@
 //     aceleracion, y el cambio de sentido es inmediato. Cada paso lo da un
 //     temporizador del ESP32 (esp_timer) a la velocidad exacta, asi la velocidad
 //     ya no depende de lo que tarde el loop (opto, musica, luz, pagina, lazy susan).
-//   - SIN ENDSTOP: el sentido lo cambia el conteo de pasos, con el carrete
-//     (DIAMETRO_CARRETE_MM = 37.5) y el hilo (LARGO_HILO_MM = 250). Al ENCENDER la
-//     estrella debe estar ARRIBA, en el tope: esa es la posicion 0. Baja, el hilo
-//     se desenrolla, sube enrollandose al reves y cambia de sentido MARGEN_TOPE_MM
-//     (3 cm) antes de llegar arriba; luego regresa el MISMO recorrido hasta el tope
-//     de inicio, y asi sin parar. El microswitch ya no se usa para las estrellas.
+//   - HOMING + PASOS: al encender (y tras PARO o 'h') buscan el microswitch; donde se
+//     pica queda guardado el LIMITE (posicion 0). Desde ahi suben y bajan contando
+//     pasos con el carrete (DIAMETRO_CARRETE_MM = 37.5) y el hilo (LARGO_HILO_MM = 250):
+//     bajan, el hilo se desenrolla, suben enrollandose al reves y cambian de sentido
+//     MARGEN_TOPE_MM (3 cm) antes de llegar arriba; luego regresan el MISMO recorrido
+//     hasta el limite, y asi sin parar. No dependen del endstop despues del homing;
+//     si se vuelve a picar, ese punto es el nuevo limite y cambian de sentido ahi.
 //   - La velocidad que eligen el premio / reposo (velEstrellas) NO cambia.
 //  Lo de abajo describe el v8.2; donde no coincida, manda esta nota.
 // ---------------------------------------------------------------------
@@ -403,6 +404,7 @@ bool endstopArmado = false;          // evita contar el mismo picado dos veces
 long vueltasEndstop = 0;
 long pasosHoming = 0;
 long posInicioE = 0;                 // v8.3-2C ESTRELLAS: donde empezo el giro actual
+int  lejosE = -SENTIDO_INICIAL;      // v8.3-2C ESTRELLAS: sentido en que se alejan del limite (posicion 0)
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
@@ -822,21 +824,21 @@ void iniciarArranque() {
   sentidoE = SENTIDO_INICIAL;
   bobinasE(true);
   posInicioE = estrellas.currentPosition();
-  estrellas.setSpeed(0);             // v8.3-2C ESTRELLAS SIN ENDSTOP: ya no buscan el microswitch
+  estrellas.setSpeed(SENTIDO_INICIAL * V_HOMING_E);   // homing: buscan el microswitch
   velE = 0;
   dfVolumenEn = millis() + 2000;     // el DFPlayer pudo reiniciarse (paro): reenvia el volumen
   tMusicaLista = millis() + 2300;    // y despues vuelve a poner la musica
   musicaSonando = false;
   Log.println();
-  Log.println(">> Estrellas sin endstop: la posicion 0 es ARRIBA (al encender la estrella debe estar en el tope).");
+  Log.println(">> Buscando el tope de las estrellas (presiona el microswitch si no hay mecanismo).");
 }
 
 // Termina el arranque (como la V3): posicion 0 en el microswitch y las estrellas
 // se ALEJAN de el (sentido contrario al de la busqueda); luego sigue su ciclo.
 void terminarArranque() {
-  static bool posicionFijada = false;    // v8.3-2C ESTRELLAS SIN ENDSTOP: la posicion 0 (arriba) es la del
-  if (!posicionFijada) { estrellas.setCurrentPosition(0); posicionFijada = true; }   // encendido; tras PARO o h se conserva
+  estrellas.setCurrentPosition(0);       // donde se pico el microswitch = LIMITE (posicion 0)
   sentidoE = -SENTIDO_INICIAL;
+  lejosE = sentidoE;                     // hacia donde se alejan del limite
   velE = V_ESTRELLAS_LENTO;
   empezarAGirarE();                  // espera a soltar el microswitch antes de contar el siguiente
   if (calibrado) iniciarSesion(); else iniciarCalibracion();
@@ -1217,9 +1219,14 @@ void moverEstrellas() {
 
   // ---- Arranque: buscar el microswitch ----
   if (estadoE == E_BUSCANDO) {
-    // v8.3-2C ESTRELLAS SIN ENDSTOP: no se busca el microswitch; empiezan de inmediato
-    Log.printf(">> Estrellas: suben y bajan contando pasos (%ld de tope a tope, cambian %ld antes).\n", PASOS_RECORRIDO_E, PASOS_MARGEN_E);
-    terminarArranque();
+    if (topePresionado()) {
+      Log.printf(">> Tope encontrado: limite guardado. Suben y bajan contando pasos (%ld, cambian %ld antes del otro tope).\n",
+                 PASOS_RECORRIDO_E, PASOS_MARGEN_E);
+      terminarArranque();
+    } else if ((pasosHoming = labs(estrellas.currentPosition() - posInicioE)) > HOMING_MAX_PASOS) {
+      Log.println("!! No encontre el microswitch: el limite (posicion 0) queda donde estan ahora (revisa microswitch y SENTIDO_INICIAL).");
+      terminarArranque();
+    }
     return;
   }
 
@@ -1240,7 +1247,19 @@ void moverEstrellas() {
           // medidos hacia el lado al que se alejan al empezar. Cambian de sentido 3 cm antes
           // del tope del otro lado (d = recorrido - margen) y la vuelta es igual de larga que
           // la ida: regresan hasta donde empezaron, arriba (d = 0).
-          const int lejos = -SENTIDO_INICIAL;
+          // Si se vuelve a picar el microswitch: ese punto es el nuevo limite y cambian de sentido.
+          if (!endstopArmado) {
+            if (digitalRead(PIN_TOPE) == HIGH) endstopArmado = true;
+          } else if (topePresionado()) {
+            vueltasEndstop++;
+            Log.println("   Estrellas: microswitch presionado. Nuevo limite y cambio de sentido.");
+            estrellas.setCurrentPosition(0);
+            sentidoE = -sentidoE;
+            lejosE = sentidoE;
+            empezarAGirarE();
+            break;
+          }
+          const int lejos = lejosE;
           long d = estrellas.currentPosition() * lejos;
           if ((sentidoE == lejos && d >= PASOS_RECORRIDO_E - PASOS_MARGEN_E) ||
               (sentidoE != lejos && d <= 0)) {
