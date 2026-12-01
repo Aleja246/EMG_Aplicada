@@ -347,8 +347,6 @@ bool endstopArmado = false;          // evita contar el mismo picado dos veces
 long vueltasEndstop = 0;
 long pasosHoming = 0;
 int  lejosE = -SENTIDO_INICIAL;      // v8.3-2C HOMING + PASOS: sentido en que se alejan de la posicion inicial
-// Destino del giro actual: alejandose = hasta PASOS_IDA_E; regresando = la posicion inicial (0)
-long destinoE() { return sentidoE == lejosE ? (long)lejosE * PASOS_IDA_E : 0; }
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
@@ -748,6 +746,10 @@ void iniciarSesion();
 void iniciarCalibracion();
 
 // Estrellas: la posicion actual es 0 y empiezan a girar (como motor_endstop.ino)
+// Destino del giro actual: alejandose = hasta PASOS_IDA_E; regresando = la posicion inicial (0)
+// (va aqui, despues de los tipos: el IDE de Arduino pone los prototipos antes de la primera funcion)
+long destinoE() { return sentidoE == lejosE ? (long)lejosE * PASOS_IDA_E : 0; }
+
 void empezarAGirarE() {
   bobinasE(true);
   estrellas.moveTo(destinoE());       // v8.3-2C HOMING + PASOS (antes: MUY_LEJOS hasta pisar el endstop)
