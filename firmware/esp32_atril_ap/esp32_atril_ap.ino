@@ -232,6 +232,10 @@ const float PASOS_VUELTA_E      = 4076.0f;   // medios pasos por vuelta del eje 
 const long  PASOS_RECORRIDO_E   = (long)(2.0f * LARGO_HILO_MM / (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);   // tope a tope: ~17 300
 const long  PASOS_MARGEN_E      = (long)(MARGEN_TOPE_MM / (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);         // ~1 040
 const long  PASOS_IDA_E         = PASOS_RECORRIDO_E - PASOS_MARGEN_E;                                           // ~16 260
+// Si al regresar llegan a la posicion inicial sin picar el microswitch (el motor se salto
+// pasos), siguen subiendo hasta esto mas, buscandolo; si no lo pican, cambian de sentido igual.
+const float EXTRA_BUSCAR_TOPE_MM = 30.0f;
+const long  PASOS_EXTRA_E        = (long)(EXTRA_BUSCAR_TOPE_MM / (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);  // ~1 040
 // Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
 // v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
 const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
@@ -1204,6 +1208,13 @@ void moverEstrellas() {
         }
         // v8.3-2C HOMING + PASOS: llegaron al final del recorrido contado en pasos
         if (estrellas.distanceToGo() == 0) {
+          // De regreso llegaron a la posicion inicial (0) sin picar el microswitch: siguen subiendo
+          // hasta PASOS_EXTRA_E mas, buscandolo (al picarlo se resetea la posicion, arriba).
+          if (sentidoE != lejosE && estrellas.currentPosition() * lejosE > -PASOS_EXTRA_E) {
+            Log.println("   Estrellas: llegaron a la posicion inicial sin picar el microswitch. Siguen subiendo, buscandolo.");
+            estrellas.moveTo(-(long)lejosE * PASOS_EXTRA_E);
+            break;
+          }
           Log.println("   Estrellas: fin del recorrido (pasos). Cambio de sentido.");
           sentidoE = -sentidoE;
           empezarAGirarE();
