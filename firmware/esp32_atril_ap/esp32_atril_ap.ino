@@ -32,6 +32,15 @@
 //     encendido, aunque no haya contraccion. Al apagarlo vuelve a lo normal.
 //   - CANCIONES: por cada grupo la pagina elige "aleatorio" (asi arranca
 //     siempre) o una cancion fija (esfuerzo 001-006, reposo 007-012).
+//  v8.3-2C HOMING + PASOS (solo cambia el recorrido de las estrellas):
+//   - Al encender (y tras PARO o 'h') buscan el microswitch como siempre; donde se
+//     pica queda la POSICION INICIAL (0). Desde ahi el recorrido se cuenta en pasos
+//     con el carrete (DIAMETRO_CARRETE_MM = 37.5) y el hilo (LARGO_HILO_MM = 250):
+//     de un tope al otro el hilo se desenrolla y se vuelve a enrollar (2 x 250 mm).
+//     Van hasta MARGEN_TOPE_MM (3 cm) antes del otro tope y regresan a la posicion
+//     inicial, y asi sin parar: ya no esperan al endstop para cambiar de sentido.
+//   - Si el microswitch se vuelve a picar, ahi se resetea la posicion inicial (0)
+//     y cambian de sentido.
 //  Lo de abajo describe el v8.2; donde no coincida, manda esta nota.
 // ---------------------------------------------------------------------
 //  Entrada: el Arduino UNO R4 (arduino_emg_ap.ino) manda por el
@@ -215,6 +224,14 @@ const long MUY_LEJOS       = 1000000L;   // objetivo "infinito": gira hasta pisa
 const int  V_HOMING_E      = 200;        // pasos completos/s al buscar el microswitch
                                          // (= los 400 medios pasos/s del arranque de la V3)
 const long HOMING_MAX_PASOS = 20000;     // si no lo encuentra en estos pasos, sigue sin el
+// v8.3-2C HOMING + PASOS: recorrido de las estrellas contado con las medidas del mecanismo
+const float DIAMETRO_CARRETE_MM = 37.5f;
+const float LARGO_HILO_MM       = 250.0f;
+const float MARGEN_TOPE_MM      = 30.0f;     // regresan 3 cm antes del otro tope
+const float PASOS_VUELTA_E      = 4076.0f;   // medios pasos por vuelta del eje del 28BYJ-48
+const long  PASOS_RECORRIDO_E   = (long)(2.0f * LARGO_HILO_MM / (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);   // tope a tope: ~17 300
+const long  PASOS_MARGEN_E      = (long)(MARGEN_TOPE_MM / (PI * DIAMETRO_CARRETE_MM) * PASOS_VUELTA_E);         // ~1 040
+const long  PASOS_IDA_E         = PASOS_RECORRIDO_E - PASOS_MARGEN_E;                                           // ~16 260
 // Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
 // v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
 const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
@@ -329,6 +346,9 @@ int  sentidoE = SENTIDO_INICIAL;
 bool endstopArmado = false;          // evita contar el mismo picado dos veces
 long vueltasEndstop = 0;
 long pasosHoming = 0;
+int  lejosE = -SENTIDO_INICIAL;      // v8.3-2C HOMING + PASOS: sentido en que se alejan de la posicion inicial
+// Destino del giro actual: alejandose = hasta PASOS_IDA_E; regresando = la posicion inicial (0)
+long destinoE() { return sentidoE == lejosE ? (long)lejosE * PASOS_IDA_E : 0; }
 bool abajoEsActividad = ABAJO_ES_ACTIVIDAD;
 unsigned long tCambioCabeza = 0;     // cuando cambio por ultima vez arriba <-> abajo
 bool abajoAntes = false;
@@ -730,7 +750,7 @@ void iniciarCalibracion();
 // Estrellas: la posicion actual es 0 y empiezan a girar (como motor_endstop.ino)
 void empezarAGirarE() {
   bobinasE(true);
-  estrellas.moveTo((long)sentidoE * MUY_LEJOS);
+  estrellas.moveTo(destinoE());       // v8.3-2C HOMING + PASOS (antes: MUY_LEJOS hasta pisar el endstop)
   estadoE = E_GIRANDO;
   endstopArmado = false;             // se arma hasta que el endstop este suelto
   Log.printf("   Estrellas: girando hacia el lado %s\n", sentidoE > 0 ? "POSITIVO" : "NEGATIVO");
@@ -762,6 +782,7 @@ void iniciarArranque() {
 void terminarArranque() {
   estrellas.setCurrentPosition(0);
   sentidoE = -SENTIDO_INICIAL;
+  lejosE = sentidoE;                 // v8.3-2C HOMING + PASOS: posicion inicial = donde se pico
   velE = V_ESTRELLAS_LENTO;
   estrellas.setMaxSpeed(velE);
   estrellas.setAcceleration(ACELERACION);
@@ -1159,7 +1180,7 @@ void moverEstrellas() {
   } else {
     if (frenando) {                          // al seguir, retoman lo que hacian
       frenando = false;
-      estrellas.moveTo(estadoE == E_GIRANDO ? (long)sentidoE * MUY_LEJOS : 0);
+      estrellas.moveTo(estadoE == E_GIRANDO ? destinoE() : 0);
     }
     float v = velEstrellas();
     if (v != velE) { velE = v; estrellas.setMaxSpeed(v); }
@@ -1170,11 +1191,20 @@ void moverEstrellas() {
         if (!endstopArmado) {
           if (digitalRead(PIN_TOPE) == HIGH) endstopArmado = true;
         } else if (topePresionado()) {
-          // Cada vez que se presiona el microswitch: cambian de sentido de inmediato
+          // v8.3-2C HOMING + PASOS: si se vuelve a picar, ahi se resetea la posicion inicial
           vueltasEndstop++;
-          Log.println("   Estrellas: microswitch presionado. Cambio de sentido.");
+          Log.println("   Estrellas: microswitch presionado. Se resetea la posicion inicial y cambian de sentido.");
+          estrellas.setCurrentPosition(0);
           sentidoE = -sentidoE;
+          lejosE = sentidoE;
           empezarAGirarE();                  // gira hacia el otro lado (espera a que se suelte)
+          break;
+        }
+        // v8.3-2C HOMING + PASOS: llegaron al final del recorrido contado en pasos
+        if (estrellas.distanceToGo() == 0) {
+          Log.println("   Estrellas: fin del recorrido (pasos). Cambio de sentido.");
+          sentidoE = -sentidoE;
+          empezarAGirarE();
         }
         break;
       case E_REGRESANDO:
