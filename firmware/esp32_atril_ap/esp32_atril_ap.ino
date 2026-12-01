@@ -34,7 +34,7 @@
 //     siempre) o una cancion fija (esfuerzo 001-006, reposo 007-012).
 //  v8.3-2C ESTRELLAS (solo cambia el motor de las estrellas):
 //   - Se mueven como la prueba de estrellas (AccelStepper HALF4WIRE, setSpeed +
-//     runSpeed): velocidad CONSTANTE de 700 / 1100 medios pasos/s, sin rampa de
+//     runSpeed): velocidad CONSTANTE de 500 / 1100 medios pasos/s, sin rampa de
 //     aceleracion, y el cambio de sentido es inmediato. Cada paso lo da un
 //     temporizador del ESP32 (esp_timer) a la velocidad exacta, asi la velocidad
 //     ya no depende de lo que tarde el loop (opto, musica, luz, pagina, lazy susan).
@@ -291,7 +291,7 @@ const long  PASOS_MARGEN_E      = (long)(MARGEN_TOPE_MM * PASOS_POR_MM_X1000 / 1
 // Velocidades de las estrellas en MEDIOS pasos por segundo (el motor va en HALF4WIRE).
 // v8.3: 600 y 1100, probadas con el eje de las estrellas (se nota el cambio).
 const int  V_ESTRELLAS_RAPIDO = 1100;  // en REPOSO, para atraer la mirada
-const int  V_ESTRELLAS_LENTO  = 700;   // durante el PREMIO (para seguirlas), calibrando o sin datos
+const int  V_ESTRELLAS_LENTO  = 500;   // durante el PREMIO (para seguirlas), calibrando o sin datos
 const int  ACELERACION   = 1500;    // (v8.3-2C ESTRELLAS: ya no se usa; las estrellas van sin rampa, como la prueba)
 const int  V_PLANETAS    = 400;    // pasos/s (~1.8 rpm, una vuelta del eje en ~34 s). Hasta ~400 si quieres mas rapido
 const int  ACEL_PLANETAS = 200;    // pasos/s^2: arranque suave del lazy susan
